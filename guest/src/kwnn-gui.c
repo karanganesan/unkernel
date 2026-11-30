@@ -30,8 +30,9 @@
  *
  * The picture is the tool's generated one unless a PPM is given; it is
  * blurred at --size (default: what fits the display, at most 640x400).
- * --log prints what happens, a line each starting "kwnn gui: " (ready, each
- * blur's time, the C blur's, the tests' counts), for test/nn.test.ts.
+ * --log prints what happens, a line each starting "kwnn gui: " (ready, the
+ * slider's box, each blur's time, the C blur's, the tests' counts), for the
+ * tests (test/nn/gui-check.mjs, test/nn/check.mjs --gui).
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -171,6 +172,73 @@ static int textf(int x, int y, uint32_t c, const char *fmt, ...)
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 	return text(x, y, buf, c);
+}
+
+/*
+ * A piece of what a page says: text in one colour; @brk starts a line (2: a
+ * line of its own, cut at the window's edge); @bar puts a bar filled to
+ * that many percent after it (-1: none).
+ */
+struct piece {
+	uint32_t c;
+	int brk, bar;
+	char s[120];
+};
+
+__attribute__((format(printf, 5, 6)))
+static struct piece *piece(struct piece *p, uint32_t c, int brk, int bar, const char *fmt, ...)
+{
+	va_list ap;
+
+	p->c = c, p->brk = brk, p->bar = bar;
+	va_start(ap, fmt);
+	vsnprintf(p->s, sizeof(p->s), fmt, ap);
+	va_end(ap);
+	return p + 1;
+}
+
+/*
+ * Flow @n pieces between the window's margins from line @y on, a word that
+ * would pass the right margin going on at the left of the next line;
+ * @paint 0 only counts. Returns the lines they take.
+ */
+static int flow(const struct piece *p, int n, int y, int paint)
+{
+	int left = 12 * S, right = W - 12 * S, x = left, lines = 0;
+
+	for (int i = 0; i < n; i++, p++) {
+		const char *t = p->s;
+
+		if (p->brk) {
+			if (lines)
+				y += LH;
+			x = left, lines++;
+		}
+		if (p->brk == 2) {
+			if (paint)
+				text_n(x, y, t, p->c, (right - left) / CW);
+			continue;
+		}
+		while (*t) {
+			int gap = (int)strspn(t, " "), len = (int)strcspn(t + gap, " ");
+
+			if (x > left && x + (gap + len) * CW > right)
+				x = left, y += LH, lines++;
+			else
+				x += gap * CW;
+			if (paint)
+				text_n(x, y, t + gap, p->c, len);
+			x += len * CW, t += gap + len;
+		}
+		if (p->bar >= 0) {
+			if (x > left && x + 20 * CW > right)
+				x = left, y += LH, lines++;
+			if (paint)
+				rect(x, y, 20 * CW, 7 * S, EDGE), rect(x, y, 20 * CW * p->bar / 100, 7 * S, WARN);
+			x += 20 * CW;
+		}
+	}
+	return lines;
 }
 
 /* An RGBA picture into a box, whole, at the largest size that fits (nearest pixels). */
@@ -531,18 +599,62 @@ static void set_sigma(double s)
 	dirty = 1;
 }
 
+/*
+ * What the blur page says under its slider: the blur's size and time, the
+ * comparison with C, and the keys. @longest: about the most it says (the
+ * numbers at their usual widest), which decides the room it gets
+ * (blur_lines), so that nothing moves while the window is open.
+ */
+static int blur_says(struct piece *out, int longest)
+{
+	struct piece *p = out;
+	int accel = longest || (nn && B.built), cpu = longest ? 3 : B.cpu;
+
+	p = piece(p, DIM, 1, -1, "%dx%d, %d taps   ", B.w ? B.w : 640, B.h ? B.h : 400, 2 * (int)ceil(3 * (longest ? 12 : B.sigma)) + 1);
+	if (accel) {
+		const char *on = longest ? "cpu, gpu" : kwnn_graph_devices(B.bl.graph);
+
+		p = piece(p, GOOD, 0, -1, "accelerator %.1f ms", longest ? 999.9 : B.ms);
+		p = piece(p, DIM, 0, -1, " (best %.1f, built in %.0f ms, on %s)", longest ? 999.9 : B.best, longest ? 9999. : B.build_ms, *on ? on : "?");
+		if (longest || B.drift)
+			p = piece(p, ACCENT, 0, -1, "   %.1f fps", longest ? 999.9 : B.fps);
+	} else {
+		p = piece(p, WARN, 0, -1, "no accelerator: the blur runs in C");
+	}
+	if (cpu == 3) {
+		p = piece(p, WARN, 1, -1, "guest CPU %.0f ms in C", longest ? 9999. : B.cpu_ms);
+		if (longest || (B.worst >= 0 && B.best > 0))
+			p = piece(p, TEXT, 0, -1, ": the accelerator is %.0f times as fast; the pictures differ by at most %d of 255", longest ? 999. : B.cpu_ms / B.best, longest ? 1 : B.worst);
+	} else if (cpu) {
+		int done = ((B.cpu - 1) * B.h + B.cpu_row) * 100 / (2 * B.h);
+
+		p = piece(p, WARN, 1, done, "guest CPU: the same blur in C, %d%% ", done);
+	} else {
+		p = piece(p, DIM, 1, -1, "C: the same blur in C on the guest's CPU, to compare");
+	}
+	if (!longest && *B.note)
+		p = piece(p, BAD, 2, -1, "%s", B.note);
+	else
+		p = piece(p, DIM, 1, -1, "Left/Right: sigma   Space: drift   C: compare   1 2 3: pages   Esc: quit");
+	return (int)(p - out);
+}
+
+/* The lines kept under the slider for what the blur page says: three on a wide display, more where its lines wrap. */
+static int blur_lines;
+
 /* The slider's box on the blur page (where a press sets sigma). */
 static void slider_box(int *x, int *y, int *w, int *h)
 {
-	*x = 12 * S + 9 * CW, *y = H - 5 * LH - 2 * S, *w = W - 24 * S - 16 * CW, *h = LH;
+	*x = 12 * S + 9 * CW, *y = H - (blur_lines + 2) * LH - 2 * S, *w = W - 24 * S - 16 * CW, *h = LH;
 }
 
 static void draw_blur(int top)
 {
-	int sx, sy, sw, sh, half = (W - 36 * S) / 2, ph = H - top - 7 * LH - 12 * S, y = H - 4 * LH + 4 * S, x;
+	int sx, sy, sw, sh, half = (W - 36 * S) / 2, ph = H - top - (blur_lines + 4) * LH - 12 * S, x;
+	struct piece says[8];
 
 	text(12 * S, top, "the picture", DIM);
-	text(24 * S + half, top, nn && B.built ? "its blur, by the accelerator" : "its blur, in C on the guest's CPU", DIM);
+	text_n(24 * S + half, top, nn && B.built ? "its blur, by the accelerator" : "its blur, in C on the guest's CPU", DIM, half / CW);
 	picture(12 * S, top + LH, half, ph - LH, B.src, B.w, B.h);
 	picture(24 * S + half, top + LH, half, ph - LH, B.dst, B.w, B.h);
 	slider_box(&sx, &sy, &sw, &sh);
@@ -552,33 +664,7 @@ static void draw_blur(int top)
 	rect(sx, sy + sh / 2 - S, x - sx, 2 * S, ACCENT);
 	rect(x - 3 * S, sy, 6 * S, sh, ACCENT);
 	textf(sx + sw + CW, sy + S, TEXT, "%4.1f", B.sigma);
-
-	x = textf(12 * S, y, DIM, "%dx%d, %d taps   ", B.w, B.h, 2 * (int)ceil(3 * B.sigma) + 1);
-	if (nn && B.built) {
-		x = textf(x, y, GOOD, "accelerator %.1f ms", B.ms);
-		x = textf(x, y, DIM, " (best %.1f, built in %.0f ms, on %s)", B.best, B.build_ms, *kwnn_graph_devices(B.bl.graph) ? kwnn_graph_devices(B.bl.graph) : "?");
-		if (B.drift)
-			textf(x, y, ACCENT, "   %.1f frames a second", B.fps);
-	} else {
-		text(x, y, "no accelerator: the blur runs in C", WARN);
-	}
-	y += LH;
-	if (B.cpu == 3) {
-		x = textf(12 * S, y, WARN, "guest CPU %.0f ms in C", B.cpu_ms);
-		if (B.worst >= 0 && B.best > 0)
-			textf(x, y, TEXT, ": the accelerator is %.0f times as fast; the pictures differ by at most %d of 255", B.cpu_ms / B.best, B.worst);
-	} else if (B.cpu) {
-		int done = ((B.cpu - 1) * B.h + B.cpu_row) * 100 / (2 * B.h);
-		x = textf(12 * S, y, WARN, "guest CPU: the same blur in C, %d%% ", done);
-		rect(x, y, 20 * CW, 7 * S, EDGE);
-		rect(x, y, 20 * CW * done / 100, 7 * S, WARN);
-	} else {
-		text(12 * S, y, "C: the same blur in C on the guest's CPU, to compare", DIM);
-	}
-	if (*B.note)
-		text_n(12 * S, y + LH, B.note, BAD, (W - 24 * S) / CW);
-	else
-		text(12 * S, y + LH, "Left/Right: sigma   Space: drift   C: compare   1 2 3: pages   Esc: quit", DIM);
+	flow(says, blur_says(says, 0), H - (blur_lines + 1) * LH + 4 * S, 1);
 }
 
 static void draw_tests(int top)
@@ -601,13 +687,15 @@ static void draw_info(int top)
 {
 	char buf[1024];
 	const char *const *ops;
+	struct piece says[1];
 	unsigned n, rows, colw = 0;
 	int y = top, x;
 
 	if (!nn) {
 		text(12 * S, y, "There is no accelerator in this guest:", WARN);
 		text_n(12 * S, y + LH, why, TEXT, (W - 24 * S) / CW);
-		text(12 * S, y + 3 * LH, "The device (/dev/accel/accel0) is there only while the browser can make a WebNN context.", DIM);
+		piece(says, DIM, 1, -1, "The device (/dev/accel/accel0) is there only while the browser can make a WebNN context.");
+		flow(says, 1, y + 3 * LH, 1);
 		return;
 	}
 	n = kwnn_operations(nn, &ops);
@@ -707,10 +795,17 @@ int main(int argc, char **argv)
 		return 1;
 	if (open_display())
 		return 1;
+	if (pic)
+		B.w = w, B.h = h;
+	{
+		struct piece says[8];
+
+		blur_lines = flow(says, blur_says(says, 1), 0, 0);
+	}
 	if (!pic) {
 		if (w < 32 || h < 32 || (long long)w * h > 4 << 20) {
 			/* What the blur page shows of it, at most 640x400. */
-			w = (W - 36 * S) / 2, h = H - 12 * LH;
+			w = (W - 36 * S) / 2, h = H - (blur_lines + 9) * LH;
 			if (w > 640)
 				h = h * 640 / w, w = 640;
 			if (h > 400)
@@ -739,6 +834,12 @@ int main(int argc, char **argv)
 	memcpy(B.dst, pic, n);
 	free(pic);
 	say("ready %dx%d picture %dx%d scale %d %s", W, H, w, h, S, nn ? kwnn_description(nn) : why);
+	{
+		int sx, sy, sw, sh;
+
+		slider_box(&sx, &sy, &sw, &sh);
+		say("slider %d %d %d %d", sx, sy, sw, sh);
+	}
 	set_sigma(4);
 
 	while (!quit) {

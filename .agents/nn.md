@@ -1,12 +1,12 @@
 # Guest neural networks on WebNN (kwnn)
 
 Built: the kernel's device, the host, the command stream, the C library,
-`kwbox nn` with its window and the Python binding (Parts), tested on a
-JavaScript stand-in for WebNN (`pnpm test:nn`, `node
-test/nn/gui-check.mjs`) and on Chromium's (`node test/nn/check.mjs`;
-testing.md). Planned: the framework plug-ins, a GTK window and the page
-(Parts planned). `test/nn/probe.mjs` and
-`test/nn/blur.mjs` ask a browser's WebNN directly, with no guest.
+`kwbox nn` with its window, the Python binding and the page's option
+(Parts), tested on a JavaScript stand-in for WebNN (`pnpm test:nn`, `node
+test/nn/gui-check.mjs`) and on Chromium's (`node test/nn/check.mjs`, and
+the page: `node test/nn/page-check.mjs`; testing.md). Planned: the
+framework plug-ins and a GTK window (Parts planned). `test/nn/probe.mjs`
+and `test/nn/blur.mjs` ask a browser's WebNN directly, with no guest.
 
 `createKernel({ nn: true })` in a browser whose `navigator.ml` can make a
 context gives the guest a neural network accelerator the way Linux has
@@ -392,7 +392,7 @@ sources.debian.org, pkgs.alpinelinux.org.
 - ONNX Runtime's own WebGPU provider is such a package
   (`onnxruntime-ep-webgpu` 0.6.0, with an aarch64 wheel: Dawn on
   Vulkan), so it may already run in the guest on kwvk: untried, and the
-  bar for package 7 (Work packages, 0).
+  bar for package 3 (Work packages, 0).
 - `pywebnn` (0.5.12, the rustnn project's) is WebNN in Python on a local
   ONNX Runtime; it has no aarch64 wheel. The binding below takes the
   W3C names instead of its snake_case ones, so that the specification is
@@ -447,7 +447,7 @@ sources.debian.org, pkgs.alpinelinux.org.
     results come back, with no copy in the kernel; a buffer object is
     mostly one run, which the host needs no copy for either. PRIME, for
     tensors that are another device's dma-bufs (a camera frame of kwcam,
-    a virtio-gpu resource), comes later (Work packages, 9).
+    a virtio-gpu resource), comes later (Work packages, 6).
   - The host may write a job's buffers until it has completed the job,
     and completes every job once, also after its file was closed: pins
     and buffer objects are released only then (kernel/devices.md).
@@ -597,6 +597,16 @@ sources.debian.org, pkgs.alpinelinux.org.
   environments). `/usr/lib/kw/rc`'s kwhotplug gives `/dev/accel/accel*`
   mode 0666 (and the group `render` where the root has it), udev's
   default for the class, whenever the device comes.
+- **Page** (web.md, Neural networks): on by default, saved only as
+  `nn=0` (`?nn=`, the Neural networks box in Settings' Display and sound,
+  under Guest Vulkan). The Environment tab's Neural networks row
+  (`showNn()`) follows `vm.nn.status` and `stats`: what the browser gave
+  with the contexts open, graphs built and computations, or "no
+  accelerator" and why, as a note and not a failure, with
+  `chrome://flags/#web-machine-learning-neural-network` for a Chromium
+  without `navigator.ml`. The launcher's Neural networks tile (Tools)
+  runs `kwbox nn info` and `kwbox nn gui` on the page's display; without
+  an accelerator the window opens all the same and blurs in C.
 
 ## Parts planned
 
@@ -619,14 +629,9 @@ sources.debian.org, pkgs.alpinelinux.org.
 - **In the guest**: the shared library (a glibc build, for Debian),
   `include/kwnn.h` and `pkgconfig/kwnn.pc` in the kw layer under
   `/usr/lib/kw/`, with `PKG_CONFIG_PATH` set by `/etc/profile.d/kw-nn.sh`.
-- **Page**: on by default, saved only as `nn=0` (`?nn=`), a box under
-  Guest Vulkan. Where the probe fails the box says why
-  (`chrome://flags/#web-machine-learning-neural-network` for a Chromium
-  without `navigator.ml`) and the launcher's tile runs on the CPU. A
-  System row as Guest Vulkan's: absent and why, or attached, the
-  contexts, jobs a second and where they ran. An origin trial token for
-  the page's origin when Chromium opens one (web.md, Running and
-  deploying).
+- **Page**: an origin trial token for the page's origin when Chromium
+  opens one (web.md, Running and deploying), so that its visitors need
+  no flag.
 
 ## The whole API
 
@@ -702,15 +707,22 @@ What shows it, all programs in the guest:
   tool's tests, a line each) and **Info** (the device, the data types,
   every operation). Each blur is a job not waited for, its event taken
   with `poll()` beside the input devices. Without an accelerator it says
-  so, with the reason, and blurs in C. On Chromium's WebNN a 500x400
-  blur took 15 to 18 ms and the drift ran at 54 frames a second, 12 times
-  as fast as the 253 ms in C (2026-11-30, `node test/nn/check.mjs --gui
-  1280x720`).
+  so, with the reason, and blurs in C. It lays itself out for the
+  display it finds (the page's is its Display window's size, a phone's
+  included): the picture's size from the room, the text at twice the
+  size from 1000 pixels of width on, and what it says under the slider
+  flowed into the width, with the room for the most it says kept from
+  the start, so nothing moves later (checked at 390x700, 640x480,
+  1012x633 and 1280x720). On Chromium's WebNN a 500x400 blur took 15 to
+  18 ms and the drift ran at 54 frames a second, 12 times as fast as the
+  253 ms in C (2026-11-30, `node test/nn/check.mjs --gui 1280x720`); on
+  the page, the launcher's tile opens it (`node test/nn/page-check.mjs`:
+  a 264x284 blur in 18 ms in a 568x426 Display window).
 - Planned: a GTK 4 window in Python (`nn/demo/blur.py`, PyGObject, on the
   page's Wayland desktop) with a picture or the camera (`/dev/video0`,
   kwcam), and later background blur: a segmentation model through LiteRT
   and the delegate picks the person, the graph above blurs the rest (the
-  frameworks' path, packages 6 and 7).
+  frameworks' path, packages 2 and 3).
 
 The graph on the host's side alone (`node test/nn/blur.mjs`: the same
 machine and Chromium as Measured, the CPU backend, RGBA,
@@ -734,64 +746,44 @@ says little about a GPU.
 
 ## Work packages
 
-Each ends with its check. 0 decides whether the rest is worth building.
+What is built has its checks in testing.md. What is left, each with its
+check; 0 decides how much the plug-ins are worth:
 
-0. **Measure the gain.** In the Debian guest and on the host, LiteRT's
-   `benchmark_model` on MobileNetV2 (float) with XNNPACK, one CPU and
-   four: the factor a CPU-only host buys. `probe.mjs` and `blur.mjs` in
-   Chrome with the flag on a Mac, on Windows 11 and on Linux with a GPU
-   (Chrome 160), their `--limits` output kept as test data.
-   `onnxruntime-ep-webgpu` on kwvk (Guest interfaces). Stop if no host
-   shows a factor worth a kernel driver.
-1. **Host and command stream.** `nn/PROTOCOL.md`, `js/core/nn.ts`,
-   `nn-fake.ts`. Check: `pnpm test:nn-host` (no kernel, no browser: the
-   imports on a memory of their own against `FakeMl`; attach and
-   detach, a rejected probe, loss, tombstones, hostile streams,
-   `maxBytes`), and `node test/nn/host/check.mjs` (headless Chromium:
-   every operation its `opSupportLimits()` lists, driven through the
-   stream from the web-platform-tests' WebNN conformance data, within
-   their tolerances).
-2. **Kernel.** The patch and the config. Check: kwtest's `config:`
-   line; `pnpm test:nn` (`test/nn/nntest.c` against the CLI's `--nn`,
-   UP and 2 CPUs in worker mode: the node and its sysfs entry, a job, a
-   wait interrupted by a signal, a killed program's context gone, a
-   detach under an open file, no node without the option, with a host
-   that lacks the imports and with a probe that fails, a restored
-   snapshot's lost contexts and re-attached device).
-3. **Library and tools.** `nn/lib`, `kwbox nn`, `nn/build.sh` (aarch64
-   glibc, and native for the relay). Check: `node test/nn/relay.mjs --
-   CMD` (the host in headless Chromium, CMD on this machine with
-   `KWNN_LINK`), `test/nn/guest/nn-*.c` (a small network with known
-   numbers, int64 and float16, refusals, two threads, a lost context).
-4. **In the image.** The layer's files, modes, `KW_NN=0`. Check: `node
-   test/nn/unkernel-check.mjs` (Debian and Alpine in headless Chromium
-   with the flag, and without it: no node, `kwbox nn info` exits 1,
-   the kernel log has the reason; `--worker`, `--cpus 2`, `--snapshot`,
-   `--lose`).
-5. **Python and the demo.** `kwnn.py`, `nn/demo/`. Check: the unkernel
-   check runs `nn-blur` and the binding against `--cpu` (equal within
-   1), and reports both times; `node test/nn/page-check.mjs` opens the
-   tile and reads its status line.
-6. **LiteRT delegate.** Check: MobileNetV2 and a segmentation model
-   (float) through `ai-edge-litert` natively by the relay and in the
+0. **Measure the gain with a framework.** In the Debian guest and on the
+   host, LiteRT's `benchmark_model` on MobileNetV2 (float) with XNNPACK,
+   one CPU and four: the factor a CPU-only host buys. `probe.mjs` and
+   `blur.mjs` in Chrome with the flag on a Mac, on Windows 11 and on
+   Linux with a GPU, their `--limits` output kept as test data.
+   `onnxruntime-ep-webgpu` on kwvk (Guest interfaces).
+1. **The library for other programs.** A shared `libkwnn.so` (a glibc
+   build for Debian, a musl one for Alpine), `kwnn.h` and `kwnn.pc` in
+   the kw layer, and a socket transport (`KWNN_LINK`) so that a program
+   built on this machine reaches a host in headless Chromium. Check: a
+   program linked against the layer's library in each image; the tool's
+   tests natively through the socket.
+2. **LiteRT delegate.** Check: MobileNetV2 and a segmentation model
+   (float) through `ai-edge-litert` natively by the socket and in the
    guest, top-5 and the mask against the CPU's, every node delegated;
    a model with an operator the limits lack splits and stays right; a
    model with a dynamic shape is left alone.
-7. **ONNX Runtime provider.** Check: the same through `onnxruntime`,
+3. **ONNX Runtime provider.** Check: the same through `onnxruntime`,
    with `get_ep_devices()` listing kwnn only while the node is there
    and `session.disable_cpu_ep_fallback=1` proving full coverage on
    the models that have it.
-8. **Page.** The option, the row, the tile. Check: `pnpm
-   typecheck:web`, `node test/nn/page-check.mjs` with and without the
-   flag.
-9. **Later**, each on a measurement: quantized LiteRT models (WebNN's
+4. **A GTK window** (The demo), once 2 or 3 gives it a model to run.
+5. **Every operation against the web-platform-tests' data**: the host
+   driven through the stream in headless Chromium with the WebNN
+   conformance tests' inputs and tolerances, for every operation its
+   `opSupportLimits()` lists (`kwbox nn test` checks 11 kinds of graph
+   against C, not each operation).
+6. **Later**, each on a measurement: quantized LiteRT models (WebNN's
    `quantizeLinear` and `dequantizeLinear` around each operation, which
    Chromium's LiteRT backend fuses back into integer kernels:
-   `services/webnn/tflite/README.md`); LiteRT's backend ABI; GEM
-   buffers and PRIME (a camera frame to a tensor with no copy); tensors
-   that stay in the browser between runs (ONNX Runtime's allocator and
-   data transfer hooks: a language model's cache); a musl build;
-   `navigator.ml` for the guest's Node.
+   `services/webnn/tflite/README.md`); LiteRT's backend ABI; PRIME (a
+   camera frame to a tensor with no copy); tensors that stay in the
+   browser between runs (ONNX Runtime's allocator and data transfer
+   hooks: a language model's cache); `navigator.ml` for the guest's
+   Node.
 
 ## Rejected designs
 
@@ -814,8 +806,8 @@ Each ends with its check. 0 decides whether the rest is worth building.
   model files. Fallback operators would run at the host's speed, and
   it would work without WebNN. But it is a second runtime in the page,
   it serves one model format each, the guest's framework is bypassed,
-  and nothing of rule 4 is left. Worth revisiting only if package 6 or
-  7 shows models split into many pieces with the guest's CPU between
+  and nothing of rule 4 is left. Worth revisiting only if package 2 or
+  3 shows models split into many pieces with the guest's CPU between
   them.
 - **A WebGPU or wasm implementation of WebNN's operations for browsers
   without it**: a second project the size of the first. `nn.ml` is the
@@ -907,7 +899,7 @@ Read on 2026-11-30; licences are for what would be copied or translated.
 | What | Licence | Use |
 | --- | --- | --- |
 | W3C WebNN (`www.w3.org/TR/webnn/`, `github.com/webmachinelearning/webnn`: issues 716, 904, 940, PRs 809, 895, 923, 956, the dynamic-shape and cache explainers) | W3C Software and Document | the contract's semantics; nothing copied |
-| web-platform-tests `webnn/conformance_tests` | BSD-3-Clause | test data for package 1, fetched, not vendored |
+| web-platform-tests `webnn/conformance_tests` | BSD-3-Clause | test data for package 5, fetched, not vendored |
 | Linux `drivers/accel`, `include/uapi/drm/{ivpu,amdxdna,qaic}_accel.h` | GPL-2.0 WITH Linux-syscall-note | the uAPI's shape |
 | Linux `include/uapi/drm/{rocket,ethosu}_accel.h` | MIT | the same; `DEV_QUERY`'s form |
 | Mesa `src/gallium/frontends/teflon` | MIT | a delegate's structure, the node probe |

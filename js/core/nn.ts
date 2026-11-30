@@ -837,7 +837,8 @@ export class NnHost implements Nn, NnEnd {
 			this.onChange?.();
 		} catch (e) {
 			if (this.#down) return;
-			const why = `${errorName(e)}: ${errorMessage(e)}`;
+			// (a browser's refusal by its name, NotSupportedError: ...; a plain Error's message says it all)
+			const why = errorName(e) === "Error" ? errorMessage(e) : `${errorName(e)}: ${errorMessage(e)}`;
 			this.#status = { state: "absent", why, description: null, probeMs: performance.now() - t0 };
 			this.#log(`no accelerator for the guest: ${why}`);
 			this.device?.detach(why);

@@ -12,7 +12,7 @@ only at STREAMON and STREAMOFF. None of these imports suspends. A new
 device adds only its own imports (diff the module's imports against a
 build without it). The CLI offers vsock by default and display, sound,
 the camera, shm, virtio-gpu, serial ports, Bluetooth, USB and the neural network accelerator on request (`--display`,
-`--sound`, `--camera`, `--shm`, `--gpu`, `--serial`, `--bluetooth`, `--usb`, `--nn`); the page offers all but shm, virtio-gpu and the accelerator.
+`--sound`, `--camera`, `--shm`, `--gpu`, `--serial`, `--bluetooth`, `--usb`, `--nn`); the page offers all but shm and virtio-gpu.
 
 Sizes (lowered kernel): display +37 KiB, input +49 KiB, sound +142 KiB
 (30 KiB of it OSS; capture adds 871 bytes, 2026-11-29), vsock +45 KiB (+15.7 KB gzip), kwshm +6 KiB (+1.8 KB

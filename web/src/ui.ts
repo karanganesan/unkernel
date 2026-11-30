@@ -154,6 +154,7 @@ export function createUi(cfg: Config) {
 		askleave: cfg.askLeave ? "on" : "off",
 		gl: cfg.glParam ? "on" : "off",
 		vk: cfg.vkParam ? "on" : "off",
+		nn: cfg.nn ? "on" : "off",
 		tailscale: cfg.tailscaleParam ? "on" : "off",
 		tsserver: cfg.tsServer,
 		tsserverkey: cfg.tsServerKey,
@@ -683,6 +684,8 @@ export function createUi(cfg: Config) {
 		set("gl", (o.gl === "on") === glDefault(o.display !== "off") ? null : o.gl === "on" ? "1" : "0");
 		// Guest Vulkan: saved only when off (on by default).
 		set("vk", o.vk === "off" ? "0" : null);
+		// The neural network accelerator: saved only when off.
+		set("nn", o.nn === "off" ? "0" : null);
 		// Tailscale: off by default; its fields are kept while it is off. The auth key is no setting (reboot()).
 		set("tailscale", o.tailscale === "on" ? "1" : null);
 		set("tsserver", o.tsserver.trim().replace(/\/+$/, "") || null);

@@ -129,9 +129,9 @@ try {
 	const next = await g.line(/kwnn gui: blur sigma=4\.5 taps=29 /, at);
 	report("Right: another sigma, another graph", !!next, next[0]);
 	at = g.log.length;
-	// A press at three quarters of the slider (kwnn-gui.c slider_box(): from 12S + 9 characters to the width less 12S + 7 characters, 5 lines above the bottom).
-	const S = Number(ready[5]), sx = 12 * S + 9 * 6 * S, sw = W - 24 * S - 16 * 6 * S, sy = H - 5 * 10 * S + 3 * S;
-	g.vm.evdev.moveTo((sx + sw * 0.75) / W, sy / H);
+	// A press at three quarters of the slider, whose box the window logs (kwnn-gui.c slider_box()).
+	const [sx, sy, sw, sh] = (await g.line(/kwnn gui: slider (\d+) (\d+) (\d+) (\d+)/)).slice(1).map(Number);
+	g.vm.evdev.moveTo((sx + sw * 0.75) / W, (sy + sh / 2) / H);
 	g.vm.evdev.tabletButton(0x110, true);
 	await sleep(80);
 	g.vm.evdev.tabletButton(0x110, false);

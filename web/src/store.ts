@@ -263,6 +263,8 @@ export interface Options {
 	gl: "on" | "off";
 	/** Guest Vulkan (?vk=), Debian only; on by default where WebGPU is. */
 	vk: "on" | "off";
+	/** The neural network accelerator on WebNN (?nn=0: off). */
+	nn: "on" | "off";
 	/** Tailscale (?tailscale=1), off by default; its login server, that server's key and the node's host name (?tsserver=, ?tsserverkey=, ?tshost=). */
 	tailscale: "on" | "off";
 	tsserver: string;
