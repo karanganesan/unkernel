@@ -17,7 +17,8 @@
 # by group name, so on a root without that group (the base shell) the
 # device stays root's. The drivers
 # make these devices at boot; the ones that come later (a USB device on
-# kwusb: /dev/bus/usb/*/* and /dev/ttyUSB*, 0666) get theirs from
+# kwusb: /dev/bus/usb/*/* and /dev/ttyUSB*, 0666; kwnn's accelerator,
+# /dev/accel/accel*, 0666) get theirs from
 # kwhotplug, which this starts (kwbox hotplug: it listens to the kernel's
 # uevents). It also makes udev's
 # links /dev/fd, /dev/stdin, /dev/stdout and /dev/stderr (bash's <(...)

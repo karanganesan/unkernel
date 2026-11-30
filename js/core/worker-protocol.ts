@@ -22,6 +22,7 @@ import type { ShmCall, ShmCallResult, ShmInfo, ShmPlace } from "./shm.ts";
 import type { SerialDown, SerialUp } from "./serial.ts";
 import type { BtDown, BtUp } from "./bluetooth.ts";
 import type { UsbFromWorker, UsbToWorker } from "./usb.ts";
+import type { NnSpec, NnState } from "./nn.ts";
 import type { GpuInit, GpuReply, GpuRequest } from "./gl-gpu.ts";
 import type { ExitKind } from "./kernel.ts";
 import type { BootProgress, InstanceStats } from "./instance.ts";
@@ -105,6 +106,12 @@ export interface WorkerBootSpec {
 	 * both ways, usb.ts).
 	 */
 	usb?: number;
+	/**
+	 * kwnn: WebNN's end (NnHost) runs in the worker, next to the kernel, on
+	 * the worker's navigator.ml (or the SDK's reference with `fake`); it
+	 * tells the owner its state ("nn", nn.ts).
+	 */
+	nn?: NnSpec;
 	/**
 	 * virtio-gpu (gpu option): the device model runs in the worker, next to
 	 * the kernel; 2D frames come as the display's. "virgl": with 3D, whose
@@ -294,6 +301,8 @@ export type FromWorker =
 	| { t: "bt"; ops: BtDown[] }
 	/** kwusb: the worker's UsbHost to the owner's UsbRemote: results, backend calls, state (data transferred). */
 	| { t: "usb"; m: UsbFromWorker }
+	/** kwnn: whether the guest has the accelerator, and its open files, whenever that changes. */
+	| { t: "nn"; state: NnState }
 	/**
 	 * The answer to "shm": the result (read's bytes transferred), or the
 	 * ShmError's code and message. After "shm-share", an info result also

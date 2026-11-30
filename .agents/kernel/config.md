@@ -128,6 +128,9 @@
   (`wasm_driver_usb_*`) (2026-11-29, LLVM 22.1.8 and Binaryen 133). Of the
   objects, usbcore is about 257 KB, the four serial drivers with
   usbserial 126 KB, kwusb 15 KB.
+- kwnn (devices.md): DRM_ACCEL (the compute accelerator class, one file
+  on DRM, which virtio-gpu has on already) and DRM_ACCEL_KWNN; seven new
+  imports (`wasm_driver_nn_*`).
 - COREDUMP (ELF_CORE follows): the notes come from the ptrace regsets
   (`CORE_DUMP_USE_REGSET`, as arm64), so `gdb prog core` works; +23.5 KB
   lowered (8,553,809 to 8,577,327 bytes), +9.1 KB gzip, +25 KB wasm64,

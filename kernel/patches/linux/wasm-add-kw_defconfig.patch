@@ -33,9 +33,9 @@ calls.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/kw_defconfig  | 270 ++++++++++++++++++++++++++++++++
+ arch/wasm/configs/kw_defconfig  | 274 ++++++++++++++++++++++++++++++++
  arch/wasm/configs/kw_smp.config |   4 +
- 2 files changed, 274 insertions(+)
+ 2 files changed, 278 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
 
@@ -43,7 +43,7 @@ diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_defconfig
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,274 @@
 +# unkernel: wasm64 kernel, emulated arm64 user mode (kwemu)
 +# CONFIG_LOCALVERSION_AUTO is not set
 +CONFIG_DEFAULT_HOSTNAME="unkernel"
@@ -236,6 +236,10 @@ new file mode 100644
 +# CONFIG_DRM_PANIC is not set
 +CONFIG_DRM_VIRTIO_GPU=y
 +CONFIG_DRM_VIRTIO_GPU_KMS=y
++# /dev/accel/accel0 (kwnn) while the host can make a WebNN context: the
++# compute accelerator class, and the one driver
++CONFIG_DRM_ACCEL=y
++CONFIG_DRM_ACCEL_KWNN=y
 +# what DRM would bring along for hardware displays: I2C (DDC), the HDMI
 +# infoframe library, panels and the panel bridge, and devmem TCP (dma-buf)
 +# CONFIG_DRM_DDC is not set

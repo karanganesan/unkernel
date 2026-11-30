@@ -146,6 +146,9 @@ kernel (SMP, below).
   kwusb gives every URB back with -ESHUTDOWN and disconnects every port
   that had a device; a work item on CPU 0 reads the ports from the new
   host.
+  kwnn ends every job with -ENODEV and makes its device stale; its work
+  item unplugs it (the open files fail) and registers a new one if the
+  new machine has an accelerator.
   The other devices need no kernel help: their host side
   restores what the kernel told it (js.md, Devices in snapshots).
 

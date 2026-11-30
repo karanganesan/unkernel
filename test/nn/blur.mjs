@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
-// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Copyright (C) 2026 Karan Ganesan <hey@karanganesan.com>
 // The blur demo's graph on WebNN in a headless Chrome on this host, with no
 // guest: what .agents/nn.md's demo sends through the device, run directly
 // on navigator.ml to show that the graph works and what it costs.

@@ -7,7 +7,7 @@ break. Longer topics are in `.agents/kernel/`:
 | --- | --- |
 | [kernel/smp.md](kernel/smp.md) | the SMP build: model, moving tasks, IPIs, MM, waiting for another CPU, devices, costs |
 | [kernel/parking.md](kernel/parking.md) | parking every task, snapshots and restore, on UP and on SMP |
-| [kernel/devices.md](kernel/devices.md) | console, kwblk, kwnet, kwfb, kwinput, kwsnd, kwcam, kwvsock, kwshm, kwvirtio and virtio-gpu, kwserial, kwbt, kwusb, 9p |
+| [kernel/devices.md](kernel/devices.md) | console, kwblk, kwnet, kwfb, kwinput, kwsnd, kwcam, kwvsock, kwshm, kwvirtio and virtio-gpu, kwserial, kwbt, kwusb, kwnn, 9p |
 | [kernel/config.md](kernel/config.md) | `kw_defconfig` rules, what is on and off, measured options |
 | [kernel/tests.md](kernel/tests.md) | kwtest and abitest coverage, other checks, debugging |
 | [kernel/guest.md](kernel/guest.md) | the base initramfs and its shell, the kw layer, the Alpine and Debian images, guest tools and shims |
@@ -54,7 +54,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
   `arch/wasm` but its configs, with hvc_wasm: UP and SMP, the arm64 user
   ABI, parking and snapshots, pc sampling); each driver, with its SMP
   part (kwblk, kwnet, kwfb, kwinput, sysrq, kwsnd, kwcam, kwvsock, kwshm,
-  kwvirtio, kwserial, kwbt, kwusb); and last `kw_defconfig` with `kw_smp.config`.
+  kwvirtio, kwserial, kwbt, kwusb, kwnn); and last `kw_defconfig` with `kw_smp.config`.
 - A fix or an extension of a piece is a `git commit --fixup` of its patch,
   autosquashed: an arch, arm64 or kwemu ABI change is a fixup of `wasm:
   add the Wasm (WebAssembly) architecture`, a config change one of `wasm:
@@ -97,7 +97,7 @@ kernel/build.sh patches  # kernel/tools/export-patches.sh: the patches and serie
 | features: the table, `kw.isa=`, AT_HWCAP, cpuinfo | `arch/wasm/kernel/cpu.c`, `kw_isa_init()` from `tlb.c` |
 | IRQ numbers, IPI bits | `arch/wasm/include/asm/irq.h` |
 | guest pc sampling (`kw_prof`, its rings and file names) | `arch/wasm/kernel/prof.c`, `asm/kwprof.h` |
-| devices | `drivers/tty/hvc/hvc_wasm.c`, `drivers/block/kwblk.c`, `drivers/net/kwnet.c`, `drivers/video/fbdev/kwfb.c`, `drivers/input/kwinput.c`, `sound/drivers/kwsnd.c`, `drivers/media/platform/kwcam.c`, `net/vmw_vsock/kwvsock.c`, `drivers/misc/kwshm.c`, `drivers/virtio/kwvirtio.c`, `drivers/tty/serial/kwserial.c`, `drivers/usb/host/kwusb.c`, `drivers/bluetooth/kwbt.c` |
+| devices | `drivers/tty/hvc/hvc_wasm.c`, `drivers/block/kwblk.c`, `drivers/net/kwnet.c`, `drivers/video/fbdev/kwfb.c`, `drivers/input/kwinput.c`, `sound/drivers/kwsnd.c`, `drivers/media/platform/kwcam.c`, `net/vmw_vsock/kwvsock.c`, `drivers/misc/kwshm.c`, `drivers/virtio/kwvirtio.c`, `drivers/tty/serial/kwserial.c`, `drivers/usb/host/kwusb.c`, `drivers/bluetooth/kwbt.c`, `drivers/accel/kwnn.c` |
 
 ## The kwemu contract (`include/kw_emu.h`)
 
@@ -277,14 +277,14 @@ kernel registers nothing for it; any other throws when called (a trap).
 restored snapshot's `__kw_resume()`, which the host answers with
 `kw_secondary_resume`) and `wasm_stack_drop` (SMP kernels only),
 `wasm_driver_console_size`, `wasm_dump_stacktrace`, the device imports (`wasm_driver_block_*`, `_net_*`, `_fb_*`, `_input_*`,
-`_sound_*`, `_camera_*`, `_vsock_*`, `_shm_*`, `_virtio_*`, `_serial_*`, `_bt_*`, `_usb_*`; devices.md) and kwemu's
+`_sound_*`, `_camera_*`, `_vsock_*`, `_shm_*`, `_virtio_*`, `_serial_*`, `_bt_*`, `_usb_*`, `_nn_*`; devices.md) and kwemu's
 `kw_host_jit_caps`/`compile`/`free` (host `js/core/jit.ts`). **`env`**
 holds only `memory`, fixed size, chosen by the host.
 
 The host writes kernel memory only for `wasm_host_irqs` (and with a
 profile the other CPUs' words, and `kw_prof`'s flags, period and ring
 tails), kwblk and kwnet data, kwinput events, kwsnd's captured PCM,
-kwcam's frames (and a compressed stream's chunks and `struct kwcam_chunk`), kwvsock packets, kwshm requests, kwserial's received bytes, kwbt's received packets, kwusb's IN data, isochronous packet results and completion records (during `wasm_driver_usb_reap`), the pages of shmem files exported to it, and WASI results (and all of it for a restored
+kwcam's frames (and a compressed stream's chunks and `struct kwcam_chunk`), kwvsock packets, kwshm requests, kwserial's received bytes, kwbt's received packets, kwusb's IN data, isochronous packet results and completion records (during `wasm_driver_usb_reap`), kwnn's tensor data read back into a job's pinned buffers and its reply (before the job completes) and completion records (during `wasm_driver_nn_reap`), the pages of shmem files exported to it, and WASI results (and all of it for a restored
 snapshot, before `kw_resume`). It does not write `boot_command_line` or the
 initrd bounds. `node test/wasi-node.ts` checks the WASI side against
 Node's `node:wasi`.
@@ -307,7 +307,8 @@ Node's `node:wasi`.
   port change; on SMP also another CPU's submits, cancels and resets for
   CPU 0), bt = 14 (kwbt: packets received,
   room to send, a controller attached or detached; on SMP also another
-  CPU's sends for CPU 0).
+  CPU's sends for CPU 0), nn = 15 (kwnn: jobs done, or the accelerator
+  attached or detached; on SMP also another CPU's jobs for CPU 0).
   Bits without a handler are cleared and
   ignored. SMP adds a word per CPU and IPI bits 24-27
   (smp.md).

@@ -15,7 +15,7 @@
 // command line, initrd) are a WASI preview 1 subset (wasi.ts); task
 // switching, kwblk, kwnet, kwfb (display.ts), kwinput (input.ts), kwsnd
 // (sound.ts), kwcam (camera.ts), kwvsock (vsock.ts), kwshm (shm.ts), kwvirtio (virtio.ts: virtio-gpu,
-// virtio-gpu.ts), kwserial (serial.ts), kwbt (bluetooth.ts), kwusb (usb.ts), the console window size, the host stack
+// virtio-gpu.ts), kwserial (serial.ts), kwbt (bluetooth.ts), kwusb (usb.ts), kwnn (nn.ts), the console window size, the host stack
 // trace and kwemu's JIT tier (kw_host_jit_*, jit.ts) are module "unkernel".
 // Every
 // import except the suspending ones (wasm_switch_to, poll_oneoff,
@@ -45,6 +45,7 @@ import { ShmDevice } from "./shm.ts";
 import { IRQ_SERIAL, SerialDevice, type SerialDown } from "./serial.ts";
 import { BluetoothDevice, IRQ_BT, type BtDown } from "./bluetooth.ts";
 import { IRQ_USB, UsbDevice } from "./usb.ts";
+import { IRQ_NN, NnDevice } from "./nn.ts";
 import { HOLD_CLOCK_LAG_MS, SNAPSHOT_COMMIT_TIMEOUT_MS, SnapshotCommitError, awakeTimeout, copySnapshotMemory, restoreSnapshotMemory, snapshotCpuMismatch, snapshotDeviceMismatch, snapshotDiskMismatch, type DeviceSnapshots, type KernelSnapshot, type SnapshotOptions } from "./snapshot.ts";
 import { VirtioHost } from "./virtio.ts";
 import { VirtioGpu, type GpuBackend } from "./virtio-gpu.ts";
@@ -234,6 +235,13 @@ export interface KernelConfig {
 	 */
 	usbPorts?: number;
 	/**
+	 * Offer kwnn (nn.ts): a compute accelerator, /dev/accel/accel0 while
+	 * WebNN's end says a context can be made. Default false:
+	 * wasm_driver_nn_init answers -ENODEV and the kernel registers nothing.
+	 * WebNN's end (NnHost) is set on `nn.end`.
+	 */
+	nn?: boolean;
+	/**
 	 * Offer kwemu's JIT tier (hot guest code compiled to WebAssembly; see
 	 * jit.ts). Default true; false makes kwemu interpret everything. A
 	 * kernel built without the tier ignores it.
@@ -410,6 +418,8 @@ export class Kernel {
 	bluetooth: BluetoothDevice;
 	/** kwusb's kernel end (usb.ts): the URBs in flight, their completions and the port status; the devices are UsbHost's. */
 	usb: UsbDevice;
+	/** kwnn's kernel end (nn.ts): the jobs in flight, their completions and the attach state; WebNN is NnHost's. */
+	nn: NnDevice;
 	memory!: WebAssembly.Memory;
 	memory64 = false;
 	/** The module imports a shared memory (a kernel linked with --shared-memory). */
@@ -521,6 +531,7 @@ export class Kernel {
 		this.serial = new SerialDevice({ ports: opts.serialPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SERIAL), send: opts.onSerial });
 		this.bluetooth = new BluetoothDevice({ enabled: opts.bluetooth, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_BT), send: opts.onBluetooth });
 		this.usb = new UsbDevice({ ports: opts.usbPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_USB) });
+		this.nn = new NnDevice({ enabled: opts.nn, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_NN) });
 		if (opts.gpu) {
 			const gpu = new VirtioGpu({ memory: () => this.memory, display: this.display, backend: opts.gpuBackend, log: this.log });
 			this.virtio.add(gpu);
@@ -959,6 +970,7 @@ export class Kernel {
 		if (this.serial.enabled) d.serial = this.serial.probed ? this.serial.saveState() : null;
 		if (this.bluetooth.enabled) d.bluetooth = this.bluetooth.probed ? this.bluetooth.saveState() : null;
 		if (this.usb.enabled) d.usb = this.usb.probed ? this.usb.saveState() : null;
+		if (this.nn.enabled) d.nn = this.nn.probed ? this.nn.saveState() : null;
 		return d;
 	}
 
@@ -982,6 +994,8 @@ export class Kernel {
 		if (d.bluetooth) this.bluetooth.restoreState(d.bluetooth);
 		// No device survives: the slots that had one show a disconnect (with or without the option now).
 		if (d.usb) this.usb.restoreState(d.usb);
+		// No context survives: the restored kernel fails what was in flight and takes this host's attach state.
+		if (d.nn) this.nn.restoreState(d.nn);
 		if (d.network && this.opts.net) {
 			this.netMac = Uint8Array.from(d.network.mac);
 			this.opts.net.attach?.(this);
@@ -1192,6 +1206,7 @@ export class Kernel {
 		Object.assign(unkernel, this.serial.imports());
 		Object.assign(unkernel, this.bluetooth.imports());
 		Object.assign(unkernel, this.usb.imports());
+		Object.assign(unkernel, this.nn.imports());
 		Object.assign(unkernel, this.jit.imports());
 
 		const imports: Record<string, Record<string, unknown>> = {

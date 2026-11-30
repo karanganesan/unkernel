@@ -1,13 +1,15 @@
 # Guest neural networks on WebNN (kwnn)
 
-Not built: this file is the plan, with what was read and measured for it
-(2026-11-30). Of the paths below only `test/nn/probe.mjs` and
-`test/nn/blur.mjs` exist; both ask a browser's WebNN directly, with no
-guest.
+Built: the kernel's device, the host, the command stream, the C library
+and `kwbox nn` (Parts), tested on a JavaScript stand-in for WebNN
+(`pnpm test:nn`: testing.md). Planned: the Python binding, the framework
+plug-ins, the GUI demo and the page (Parts planned), and the numbers on a
+real WebNN through the guest. `test/nn/probe.mjs` and `test/nn/blur.mjs`
+ask a browser's WebNN directly, with no guest.
 
 `createKernel({ nn: true })` in a browser whose `navigator.ml` can make a
-context would give the guest a neural network accelerator the way Linux
-has one: a compute accelerator device, `/dev/accel/accel0` (driver
+context gives the guest a neural network accelerator the way Linux has
+one: a compute accelerator device, `/dev/accel/accel0` (driver
 `kwnn`), a user-space driver for it, and that driver's plug-ins for the
 inference frameworks. Behind the device is the page's WebNN, i.e. the
 browser's own LiteRT, Core ML or ONNX Runtime backend on the host's CPU,
@@ -16,10 +18,10 @@ kwemu. In a browser without WebNN (most, today: WebNN, below) the guest
 has no such device and its programs run as they do now.
 
 ```
-app -> LiteRT (pip's ai-edge-litert)    -> libkwnn_litert.so   an external delegate, as Mesa's libteflon.so
-app -> ONNX Runtime (pip's onnxruntime) -> libkwnn_ort.so      a plugin execution provider
-app -> kwnn.h, python3 `kwnn`, `kwbox nn`                      all of WebNN, by its own names
-    -> libkwnn.so (nn/lib): the first /dev/accel/accel* whose DRM driver is kwnn
+app -> LiteRT (pip's ai-edge-litert)    -> libkwnn_litert.so   an external delegate, as Mesa's libteflon.so (planned)
+app -> ONNX Runtime (pip's onnxruntime) -> libkwnn_ort.so      a plugin execution provider (planned)
+app -> kwnn.h, `kwbox nn`, python3 `kwnn` (planned)            all of WebNN, by its own names
+    -> libkwnn (nn/lib): the first /dev/accel/accel* whose DRM driver is kwnn
     -> /dev/accel/accel0 (drivers/accel/kwnn.c): a context per open file, jobs
     -> wasm_driver_nn_* imports, IRQ 15
     -> NnDevice, NnHost (js/core/nn.ts, on the kernel's thread in both modes)
@@ -339,68 +341,84 @@ sources.debian.org, pkgs.alpinelinux.org.
   W3C names instead of its snake_case ones, so that the specification is
   its manual.
 
-## Parts (planned)
+## Parts
 
 - **Kernel** (`drivers/accel/kwnn.c`, one patch, `wasm: kwnn, a compute
-  accelerator served by the JavaScript host`; uAPI
-  `include/uapi/drm/kwnn_accel.h`): a DRM driver with
-  `DRIVER_COMPUTE_ACCEL` on the platform device `kwnn`, so
-  `/dev/accel/accel0` (261:0) and `/sys/class/accel/accel0`; its name in
-  `DRM_IOCTL_VERSION` is `kwnn`, which is what user space matches, as
-  Teflon matches `rocket`. It knows nothing of WebNN, as kwbt knows
-  nothing of what is behind its packets (kernel/devices.md).
+  accelerator on the JavaScript host's WebNN`; uAPI
+  `include/uapi/drm/kwnn_accel.h`, of which `nn/lib/kwnn_accel.h` is the
+  library's copy): a DRM driver with `DRIVER_COMPUTE_ACCEL` on the
+  platform device `kwnn`, so `/dev/accel/accel0` (261:0) and
+  `/sys/class/accel/accel0`; its name in `DRM_IOCTL_VERSION` is `kwnn`,
+  which is what user space matches, as Teflon matches `rocket`. It knows
+  nothing of WebNN, as kwbt knows nothing of what is behind its packets
+  (kernel/devices.md).
   - Imports (`wasm_driver_nn_*`), none of which suspends: `init` (<= 0:
     no device, nothing registered or allocated); `status` (attached or
     not, and events the read clears: jobs done, attached or detached);
-    `info(buf, max)` (the host's description for `DEV_QUERY`); `open(ctx)`
-    and `close(ctx)`; `submit(ctx, job, cmd, len, segs, n)` (the command
-    stream and the page segments of the buffers it names; the host
-    copies what it reads during the call, which is when WebNN copies a
-    constant or a written tensor anyway); `reap(buf, max)` (finished
-    jobs); `collect(ctx, job, reply, max, segs, n)` (a job's reply and
-    the tensors it read, copied into the caller's pages during the
-    call). One IRQ, `WASM_IRQ_NN` (15).
+    `info(buf, max)` (`struct kwnn_hinfo`: the interface version, the
+    limits of a job, and the host's description, or why it has no
+    accelerator; 0 before the host knows); `open(ctx)` and `close(ctx)`;
+    `submit(job)` (`struct kwnn_hjob`, read during the call: the context
+    and job ids, the command stream, the buffers as `{addr, len}`
+    segments, where the reply goes); `reap(done, max)` (finished jobs:
+    ids, status, the reply's length). One IRQ, `WASM_IRQ_NN` (15).
   - Hot attach and detach, as kwbt's controller: `init` > 0 says only
     that the host has the imports and was asked for the device; a work
     item registers the DRM device when the host says a context can be
     made and unplugs it (`drm_dev_unplug()`) when it says none can. The
     boot never waits for WebNN. When the host says none can be made the
     driver logs its reason once (`kwnn: no accelerator: ...`), so
-    `dmesg` answers "why is there no device".
+    `dmesg` answers "why is there no device". A device unplugged while a
+    file was open keeps its minor until that file is closed, so the next
+    one may be `accel1`: user space takes the first node whose driver is
+    `kwnn`.
   - ioctls in the in-tree drivers' shape: `DRM_IOCTL_KWNN_DEV_QUERY`
-    (type, size, pointer, as ethosu's: the versions, the largest job),
-    `DRM_IOCTL_KWNN_SUBMIT` (a command stream and the buffers it names
-    by index, each a user pointer and a size, read or written; a job
-    id back) and `DRM_IOCTL_KWNN_WAIT` (a job, a timeout, room for its
-    reply). User memory as ivpu's `BO_CREATE_FROM_USERPTR` and amdxdna
-    take it, but pinned only for the length of an import call: a
-    model's weights go from the page cache to the browser with no copy
-    in the guest and nothing left pinned. GEM buffers and PRIME, for
-    tensors that are another device's dma-bufs (a camera frame of
-    kwcam, a virtio-gpu resource), come later (Work packages, 9).
+    (type, size, pointer, as ethosu's: the limits of a job, the host's
+    description), `DRM_IOCTL_KWNN_SUBMIT` (a command stream, the buffers
+    it names by index, each a user pointer and a size, read or written,
+    and room for the reply; with `DRM_KWNN_SUBMIT_WAIT` it waits, with
+    `DRM_KWNN_SUBMIT_EVENT` a DRM event says when the job is done, for
+    programs that `poll()`) and `DRM_IOCTL_KWNN_WAIT` (a job, an
+    absolute timeout, room for its reply).
+  - User memory as ivpu's `BO_CREATE_FROM_USERPTR` and amdxdna take it:
+    the buffers' pages are pinned from the submit until the job has been
+    waited for or its file is closed, and their addresses go to the host
+    as segments (runs of adjacent pages), so a model's weights go from
+    the page cache to the browser, and results come back, with no copy
+    in the kernel. At most 1 GiB a job. GEM buffers and PRIME, for
+    tensors that are another device's dma-bufs (a camera frame of kwcam,
+    a virtio-gpu resource), come later (Work packages, 9).
+  - A wait that a signal or a park cycle interrupts must not restart
+    the submit, which would submit again: the ioctl returns 0 with
+    status `-EINPROGRESS`, and the library waits with
+    `DRM_IOCTL_KWNN_WAIT`. A submit on the host's CPU reaps at once what
+    the host finished during the call, so such a job costs no sleep.
   - A context is the open file (as ivpu's and rocket's): the host's
     `MLContext` and everything made on it die with the file, so a
     killed program leaks nothing in the browser.
-  - SMP: process-context calls through `kw_host_call()`, the IRQ and
-    the work items on CPU 0 (kernel/smp.md, Devices). No kthread, so
-    parking needs nothing. A park restore notifier fails every job in
-    flight and marks every open file's context lost, then the work item
-    re-reads the attach state (kernel/parking.md): a restore on a host
-    without WebNN removes the device.
+  - SMP: open and close through `kw_host_call()`, the IRQ and the work
+    item on CPU 0, and a submit on another CPU queues the job for CPU
+    0's handler (kernel/smp.md, Devices). No kthread, so parking needs
+    nothing. A park restore notifier ends every job in flight with
+    `-ENODEV` and makes the device stale; the work item unplugs it and
+    registers a new one if the new host has an accelerator
+    (kernel/parking.md): a restore on a host without WebNN removes the
+    device, and the files that were open fail with `ENODEV` either way.
   - `kw_defconfig`: `DRM_ACCEL`, `DRM_ACCEL_KWNN` (DRM is on already
     for virtio-gpu; the accel core is one file).
 - **Host** (`js/core/nn.ts`, MIT, universal, no chunk of its own: no
   wasm, no tables). `NnDevice` (`Kernel.nn`) is the kernel's end: the
-  imports, IRQ 15, the jobs between submit and collect. `NnHost`
-  (`vm.nn`) is WebNN's end, on the kernel's thread always: the page's
-  thread inline, the kernel's worker in worker mode, where
-  `navigator.ml` is too and the guest's memory lies (no hop per job),
-  CPU 0's thread on SMP.
+  imports, IRQ 15, the jobs between submit and reap, and the only code
+  that touches guest memory. `NnHost` (`vm.nn`) is WebNN's end, on the
+  kernel's thread always: the page's thread inline, the kernel's worker
+  in worker mode, where `navigator.ml` is too and the guest's memory
+  lies (no hop per job; the owner's `vm.nn` is an `NnRemote` that hears
+  the state), CPU 0's thread on SMP.
   - The probe, started with the boot and not awaited by it:
     `ml.createContext()`, `opSupportLimits()`, `destroy()`. It passes:
     attach. It fails or there is no `ml`: the device never appears, and
     why (`no navigator.ml`, the exception's name and message) is in
-    `vm.nn.status` and one `[host] nn:` line.
+    `vm.nn.status`, one `[host] nn:` line and the guest's `dmesg`.
   - A file's `MLContext` is made by its first job, with the options the
     guest sent, passed through unread: which member asks for a GPU is
     the browser's affair (`deviceType` in Chromium 159, `powerPreference`
@@ -413,41 +431,74 @@ sources.debian.org, pkgs.alpinelinux.org.
     method of the context's builder and none of `constructor`, `build`,
     `input`, `constant`; arguments are decoded from JSON, operands by
     id. No operation is named in the SDK.
-  - `context.lost`: that file's jobs fail as lost and the guest's
+  - `context.lost`: that file's later jobs fail (`-EIO`) and the guest's
     library reports it; other files go on. The host probes again, and
     detaches the device if that fails.
-  - Bytes go to WebNN as `Uint8Array` views on the guest's memory (the
-    form the draft names for a part of a `WebAssembly.Memory`), shared
-    or not.
+  - A buffer of one segment goes to WebNN as a `Uint8Array` view on the
+    guest's memory (the form the draft names for a part of a
+    `WebAssembly.Memory`), shared or not; one of several is gathered
+    first, and a tensor read is scattered into its segments.
   - Not in snapshots: a restore is a new host (the notifier above).
-- **Command stream** (`nn/PROTOCOL.md`, with package 1): a job is JSON
-  messages run in order plus the buffers they name; the reply is JSON
-  plus the tensors read. The messages are WebNN's calls: `context`,
-  `builder`, `input`, `constant`, an operation by its name, `build`,
-  `tensor`, `write`, `dispatch`, `read`, `describe`, `destroy`; an
+- **Command stream** (`nn/PROTOCOL.md`): a job is JSON messages run in
+  order, plus the buffers they name by index; the reply is JSON. The
+  messages are WebNN's calls: `context`, `limits`, `builder`, `input`,
+  `constant`, `call` (an operation by its name), `describe`, `build`,
+  `tensor`, `write`, `dispatch`, `read`, `destroy`, and `compute` (an
+  inference in one message: the given inputs written, a dispatch, the
+  given outputs read, on tensors the host keeps for the graph); an
   operand is `{"$": id}`, a number JSON cannot carry `{"n": "inf"}` or
-  `{"n": "9007199254740993"}`. A failed message makes its id a
-  tombstone, and the first reply that needs it carries the browser's
-  message, which starts with the operation's `label` (the library sets
-  it to the framework's node name). An inference is `write`s, a
-  `dispatch` and `read`s in one job: one wait. The same bytes over a
-  socket (`KWNN_LINK=tcp:HOST:PORT`) are the native test path.
-- **Library** (`nn/lib/`, C, GPL-2.0-or-later: `libkwnn.so.1`, `kwnn.h`,
-  `kwnn.pc`): contexts, builders, operands, graphs and tensors as
-  handles; `kwnn_op(builder, "conv2d", args, options)` for any
-  operation; `kwnn_limits()` (the reply's JSON and lookups in it, so a
-  plug-in asks "does `conv2d` take int8 of rank 4 here" without a round
-  trip). It opens `/dev/accel/accel0`, `accel1`, ... and takes the first
-  whose driver is `kwnn`; with none, `kwnn_open()` fails with ENODEV and
-  nothing else is touched. `KWNN_OPTIONS` (JSON) gives the context
+  `{"n": "9007199254740993"}`. A job stops at its first message that
+  fails, and its reply names that message and carries the browser's
+  error, which starts with the operation's `label`. Tensor reads do not
+  hold up the messages after them, nor the file's next job.
+- **Library** (`nn/lib/`, C, GPL-2.0-or-later: `kwnn.c`, `kwnn.h`):
+  contexts, builders, operands, graphs and tensors as handles;
+  `kwnn_call(builder, "conv2d", "[%o, %o, {'groups': %u}]", x, w, 4u)`
+  for any operation, its arguments as WebNN documents them;
+  `kwnn_limits()` (the reply's JSON) and `kwnn_limit(nn,
+  "conv2d.input.dataTypes", ...)` (a member of it, so a plug-in asks
+  what an operation takes here without a round trip). It opens
+  `/dev/accel/accel0`, `accel1`, ... and takes the first whose driver is
+  `kwnn`; with none, `kwnn_open()` fails and says so, and nothing else
+  is touched. Builder calls collect in a job that goes with the next
+  describe or build; a constant's data is read during the call, as
+  WebNN's `constant()` reads it (up to 64 KiB copied into the job, more
+  sent at once as a buffer). `KWNN_OPTIONS` (JSON) gives the context
   options of a program that passes none, so a user steers an unmodified
-  one; `KWNN_DEBUG` logs; errors go to stderr once each (`kwnn: ...`),
-  as kwvk's.
-- **Tools** (`kwbox nn`, in the layer's static program): `info` (the
-  device, what the browser said of itself, the limits in short or as
-  JSON: what `vainfo` and `vulkaninfo --summary` are for their devices)
-  and `run GRAPH.json` (a graph written as the stream's messages, fed
-  and read from files: any graph without a compiler).
+  one; `KWNN_DEVICE` names the node; `KWNN_DEBUG=1` logs every job. Only
+  linked into `kwbox` so far: the shared library, `kwnn.pc` and a socket
+  transport for native tests (`KWNN_LINK`) are not built.
+- **Tools** (`kwbox nn`, `guest/src/kwnn.c`, in the layer's static
+  program): `info` (the device, what the browser said of itself, the
+  data types with their sizes; `-v` every operation, `--limits` the
+  limits as JSON: what `vainfo` and `vulkaninfo --summary` are for their
+  devices), `test` (small graphs of each kind checked against C:
+  operations by name, constants, tensors, jobs not waited for, what the
+  browser refuses; operations the context lacks are skipped), `bench` (a
+  job's round trip, data in and out, a convolution against the same in
+  C on the guest's CPU) and `blur` (The demo). Each exits 3 with one
+  line where there is no accelerator.
+- **SDK** (`createKernel({ nn })`, `vm.nn`): `true`, or `{ ml, builder,
+  fake, contextOptions, maxBytes, describe, log }`. `ml` is anything of
+  `navigator.ml`'s shape; `fake` puts `FakeMl` there (`js/core/nn-fake.ts`:
+  a reference implementation of 44 operations in JavaScript, for tests
+  and the CLI's `--nn`, as `usb-fake.ts` is for kwusb), made on the
+  kernel's thread, so it works in worker mode, where `ml` cannot cross.
+  Without the option `wasm_driver_nn_init` answers -ENODEV; with it and
+  without `ml` or `navigator.ml` the probe fails and says so.
+  `vm.nn.status` (probing, attached, or absent and why), `ready`,
+  `stats` (files, jobs, graphs and their build time, bytes of constants
+  and tensors, refused operations by name, losses, buffers given as
+  views and copied), `contexts` (per open file: what its graphs ran on
+  by `MLGraph.devices`, bytes held). `maxBytes` bounds what one file may
+  hold in the browser (4 GiB by default).
+- **In the guest**: `kwbox nn` is in the kw layer; `/usr/lib/kw/rc`'s
+  kwhotplug gives `/dev/accel/accel*` mode 0666 (and the group `render`
+  where the root has it), udev's default for the class, whenever the
+  device comes.
+
+## Parts planned
+
 - **Python** (`nn/python/kwnn.py`, no C: `fcntl.ioctl()` on the node):
   the interfaces by their W3C names (`ML().createContext()`,
   `MLGraphBuilder`, `ctx.createTensor()`, ...), operations through
@@ -470,26 +521,12 @@ sources.debian.org, pkgs.alpinelinux.org.
   a translation of ONNX Runtime's own WebNN provider
   (`onnxruntime/core/providers/webnn/`, MIT), which makes the same
   builder calls from C++.
-- **In the guest**: all in the kw layer under `/usr/lib/kw/` (the
-  libraries, `include/kwnn.h`, `pkgconfig/kwnn.pc`, `python/kwnn.py`),
-  with `/etc/profile.d/kw-nn.sh` adding the last two to
-  `PKG_CONFIG_PATH` and `PYTHONPATH`. `/usr/lib/kw/rc` and kwhotplug
-  give `/dev/accel/accel*` mode 0666, udev's default for the class
-  (kernel/guest.md). The libraries are glibc builds (Debian), `kwbox nn`
-  and the Python binding work on every distro. `KW_NN=0` builds the
-  base without them.
-- **SDK** (`createKernel({ nn })`, `vm.nn`): `true`, or `{ ml,
-  contextOptions, maxBytes, log }`. `ml` is anything of `navigator.ml`'s
-  shape, such as `FakeMl` (`js/core/nn-fake.ts`: a small reference
-  implementation of a few operations in JavaScript, for tests and the
-  CLI's `--nn`, as `usb-fake.ts` is for kwusb). Without the option, or
-  without `ml` and `navigator.ml`, `wasm_driver_nn_init` answers
-  -ENODEV. `vm.nn.status`
-  (absent and why, probing, attached, lost), `stats` (contexts, jobs,
-  graphs and their build time, bytes of constants and tensors, refused
-  operations by name, losses), `contexts` (per open file: what its
-  graphs ran on by `MLGraph.devices`, bytes held). `maxBytes` bounds
-  what one file may hold in the browser.
+- **In the guest**: the libraries, `include/kwnn.h`, `pkgconfig/kwnn.pc`
+  and `python/kwnn.py` in the kw layer under `/usr/lib/kw/`, with
+  `/etc/profile.d/kw-nn.sh` adding the last two to `PKG_CONFIG_PATH` and
+  `PYTHONPATH`. The libraries are glibc builds (Debian); `kwbox nn` and
+  the Python binding work on every distro. `KW_NN=0` builds the base
+  without them.
 - **Page**: on by default, saved only as `nn=0` (`?nn=`), a box under
   Guest Vulkan. Where the probe fails the box says why
   (`chrome://flags/#web-machine-learning-neural-network` for a Chromium

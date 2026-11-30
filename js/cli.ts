@@ -53,7 +53,7 @@ const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro al
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
-       [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
+       [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--nn] [--worker[=shared|messages]] [--cpus N]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
        [--restore FILE]
 
@@ -259,6 +259,11 @@ with the SDK's test device on port 1 (FakeUsbBackend: a vendor-class bulk
 loopback, an interrupt IN endpoint and an isochronous one, and a HID interface
 that is hidden as WebUSB would make it; lsusb shows 1209:0001). Node has no
 real USB device; the page attaches WebUSB devices.
+--nn gives the guest a neural network accelerator (kwnn: /dev/accel/accel0,
+which guest programs use through libkwnn; kwbox nn info says what it is). In a
+browser it is the browser's WebNN; Node has none, so here it is the SDK's
+reference in JavaScript (FakeMl: 44 operations on the CPU, slower than the
+guest's own code), which is enough to run the whole path.
 
 Interactive when stdin is a TTY (raw mode; Ctrl-] quits). With --input, the text
 is typed into the console after boot (\\n = Enter, ^C = Ctrl-C, {N} = pause N
@@ -681,6 +686,7 @@ try {
 		serial: flag("serial") ? { attach: [new FakeSerialBackend()] } : undefined,
 		bluetooth: flag("bluetooth") ? { attach: new VirtualLeController({ central: new FakeGattCentral([fakeDemoPeripheral()]), address: "02:6B:77:62:74:01", label: "Fake Bluetooth" }) } : undefined,
 		usb: flag("usb") ? { attach: [new FakeUsbBackend()] } : undefined,
+		nn: flag("nn") ? { fake: true } : undefined,
 		mounts,
 		restore,
 		distro,
@@ -866,6 +872,12 @@ function finishNow(res: ExitResult): never {
 		if (s.display) process.stderr.write(`[host] display: ${s.display.attaches} attaches (opens and mode changes), ${s.display.detaches} closes\n`);
 		if (s.gpu) process.stderr.write(`[host] gpu: ${s.gpu.commands} commands (${s.gpu.errors} errors), ${s.gpu.transfers} transfers (${(s.gpu.transferBytes / 1048576).toFixed(1)} MiB copied), ${s.gpu.flushes} flushes, ${s.gpu.cursor} cursor\n`);
 		if (s.evdev) process.stderr.write(`[host] evdev: ${s.evdev.delivered} events delivered, ${s.evdev.dropped} dropped\n`);
+		if (s.nn) {
+			const n = s.nn, d = n.device;
+			process.stderr.write(`[host] nn: ${n.opened} files, ${n.jobs} jobs (${n.messages} messages, ${n.failed} failed), ${n.graphs} graphs built in ${n.buildMs.toFixed(0)} ms, ${n.dispatches} dispatches, ` +
+				`${(n.constantBytes / 1048576).toFixed(1)} MiB of constants, tensors ${(n.tensorBytesIn / 1048576).toFixed(1)} MiB in and ${(n.tensorBytesOut / 1048576).toFixed(1)} MiB out` +
+				(d ? `, ${d.views} buffers as views and ${d.copies} copied` : "") + "\n");
+		}
 		const jitLine = (who: string, j: JitStats) => process.stderr.write(!j.requested ? `[host] ${who}: not in this kernel\n` : !j.enabled ? `[host] ${who}: off\n`
 			: `[host] ${who}: ${j.compiled} compiled, ${j.live} live (max ${j.maxLive}), ${j.freed} freed, ${j.failed} failed, ` +
 				`${j.compileMs.toFixed(0)} ms compiling ${(j.bytes / 1024).toFixed(0)} KiB (longest ${j.maxCompileMs.toFixed(2)} ms); ` +

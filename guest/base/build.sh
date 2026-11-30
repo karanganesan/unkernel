@@ -116,7 +116,7 @@ mkdir -p "$layer"/{data,etc/profile.d,usr/bin,usr/sbin,usr/lib/kw}
 # vtest clients to the host's renderer over kwvsock. binfmt_misc cannot
 # pass a TOOL, so kwwasi has a link of its own (relative: the layer is at
 # / in a distro's root).
-tools=(kwvsock kwshm kwtty kw9p kwwasi kwcmd kwhotplug)
+tools=(kwvsock kwshm kwtty kw9p kwwasi kwcmd kwhotplug kwnn)
 obj="$out/kwbox-obj"
 objs=()
 rm -rf "$obj"
@@ -126,7 +126,9 @@ for t in "${tools[@]}"; do
 	objs+=("$obj/$t.o")
 done
 "${cc_guest[@]}" -c -DVTEST_BRIDGE_STREAM_ONLY -Dmain=vtest_bridge_main -o "$obj/vtest-bridge.o" "$root/gl/bridge/vtest-bridge.c"
-"${cc_guest[@]}" -o "$layer/usr/bin/kwbox" "$guest/src/kwbox.c" "${objs[@]}" "$obj/vtest-bridge.o"
+# kwnn's library (nn/lib, .agents/nn.md), which kwbox nn is built on.
+"${cc_guest[@]}" -c -o "$obj/libkwnn.o" "$root/nn/lib/kwnn.c"
+"${cc_guest[@]}" -o "$layer/usr/bin/kwbox" "$guest/src/kwbox.c" "${objs[@]}" "$obj/vtest-bridge.o" "$obj/libkwnn.o"
 rm -rf "$obj"
 ln -s /kw/layer/usr/bin/kwbox "$stage/usr/bin/kwbox"   # for the base shell
 ln -s ../../bin/kwbox "$layer/usr/lib/kw/kwwasi"

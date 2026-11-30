@@ -1,0 +1,100 @@
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<!-- Copyright (C) 2026 Karan Ganesan <hey@karanganesan.com> -->
+# kwnn command stream (version 1)
+
+What the guest's library (`nn/lib/kwnn.c`, `nn/py/kwnn.py`) sends to the
+host (`js/core/nn.ts`, `NnHost`) through the accelerator device
+(`/dev/accel/accel*`, DRM driver `kwnn`; UAPI `nn/lib/kwnn_accel.h`, the
+kernel's `include/uapi/drm/kwnn_accel.h`). The kernel carries it unread.
+
+## Jobs
+
+An open file is one WebNN context of the host's (`MLContext`). Work goes
+as jobs (`DRM_IOCTL_KWNN_SUBMIT`): a command stream, buffers of the
+caller's memory, and room for a reply.
+
+- The command stream is UTF-8 JSON: an array of messages, run in order. A
+  job's messages all run, or up to the first that fails.
+- Buffers are named in messages by their index in the job. One with
+  `DRM_KWNN_BUF_READ` is read when its message runs (WebNN copies there);
+  one with `DRM_KWNN_BUF_WRITE` is filled before the job completes. A
+  buffer's size is the data's size exactly.
+- The reply is JSON: `{"ok": [results]}`, one result for each message
+  that has one, in order; or `{"error": {"index", "op", "name",
+  "message"}}`: the index of the message that failed (-1: the job itself,
+  or a tensor read), its `op` (for `call`, the operation's name), and the
+  error's name and message as the browser gave them (`TypeError`,
+  `NotSupportedError`, ...) or `StreamError` for what this protocol
+  refuses. A reply longer than the job's room is `{"error": {"name":
+  "ReplyTooLarge", "need": bytes}}`; the messages have run.
+- Jobs of one file run in the order submitted. A job waits for a message
+  whose result later messages need (`context`, `build`, `tensor`, the
+  first `compute` of a graph); tensor reads do not hold up the messages
+  after them, nor the file's next job (WebNN orders them itself), and the
+  job completes when its reads have.
+- The job's status (`drm_kwnn_submit.status`) is 0 whenever there is a
+  reply; `-ENODEV` when the host's accelerator went away, `-EIO` for a
+  file whose context was lost (close it and open another).
+
+## Objects
+
+Builders, operands, graphs, tensors and data are named by ids the library
+chooses: positive integers, unique among the file's live objects. A
+context has no id: it is the file.
+
+## Messages
+
+| op | fields | result |
+| --- | --- | --- |
+| `context` | `options`? (MLContextOptions, passed to `createContext()` unread) | `{version, limits, types, operations, accelerated?}` |
+| `limits` | | `opSupportLimits()` |
+| `builder` | `id` | |
+| `input` | `b`, `id`, `name`, `desc` (MLOperandDescriptor) | |
+| `constant` | `b`, `id`, and `desc` with `buf` (a READ buffer) or `data` (a data object, consumed); or `dataType`, `value` (a scalar); or `tensor` (a constant tensor) | |
+| `call` | `b`, `name`, `args`, and `id` (one operand) or `ids` (a list of operands) | |
+| `describe` | `ids` (operands) | `[{dataType, shape}, ...]` |
+| `build` | `b`, `id` (the graph), `outputs` (`{name: operand}`) | `{inputs, outputs, devices, buildMs}` |
+| `tensor` | `id`, `desc` (MLTensorDescriptor); with `constant: true` also `buf` | |
+| `write` | `tensor`, `buf` (READ) | |
+| `dispatch` | `graph`, `inputs`, `outputs` (`{name: tensor}`) | |
+| `read` | `tensor`, `buf` (WRITE) | |
+| `compute` | `graph`, `inputs` (`{name: READ buffer}`), `outputs` (`{name: WRITE buffer}`) | |
+| `data` | `id`, `size` | |
+| `append` | `data`, `buf` (READ) | |
+| `destroy` | `ids` | |
+
+- `context` is a file's first message, once. `version` is this
+  protocol's; `limits` is `MLContext.opSupportLimits()` as the browser
+  gives it; `types` maps each data type tensors of this context can have
+  to its size in bits (measured: a tensor of it, read back);
+  `operations` are the names `call` takes, sorted: every method of the
+  browser's `MLGraphBuilder` other than `input`, `constant` and `build`.
+  `accelerated` is `MLContext.accelerated` where the browser has it.
+- `call` is `builder[name](...args)`. In `args`, `{"$": id}` stands for
+  the operand `id` (anywhere: in lists, in option dictionaries), and
+  `{"n": "inf" | "-inf" | "nan" | digits}` for a number JSON cannot carry
+  (digits: a BigInt). Everything else goes as it is, so an option the
+  browser adds needs nothing here. An operation that returns a list
+  (`split`, `gru`, `lstm`) takes `ids`, as many as it returns.
+- `build` ends the builder: it and its operands are gone, the graph
+  keeps the constants. `inputs` and `outputs` map names to `{dataType,
+  shape}`; `devices` is `MLGraph.devices` (or null); `buildMs` the time
+  `build()` took on the host.
+- `compute` is the common inference in one message: the host keeps a
+  tensor for each of the graph's inputs and outputs (made at the graph's
+  first `compute`), writes the given inputs, dispatches, and reads the
+  given outputs. Inputs left out keep what they held.
+- `data` and `append` send a constant too large for one job's buffers in
+  parts: `data` makes an object of `size` bytes, `append` fills it in
+  order, and a `constant` with `data` takes it.
+- `destroy` frees graphs (with their `compute` tensors), tensors, data
+  and unbuilt builders; unknown ids are ignored. Closing the file
+  destroys its context and everything of it.
+- The host limits what one file holds (constants, tensors, data: 4 GiB by
+  default): a message over it fails with `StreamError`.
+
+## Versions
+
+A library checks `context`'s `version` and refuses another. Operations,
+data types, options and limits are not part of the version: they are what
+the browser has, by name.

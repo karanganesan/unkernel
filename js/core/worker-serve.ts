@@ -475,6 +475,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				serial: spec.serial ? { ports: spec.serial, raw: { send: onSerial } } : false,
 				bluetooth: spec.bluetooth ? { raw: { send: onBt } } : false,
 				usb: spec.usb ? { ports: spec.usb, bridge: { post: (m) => post({ t: "usb", m }, usbTransfer(m)), openLocal: options.openUsb } } : false,
+				nn: spec.nn ?? false,
 				gpu: !!spec.gpu,
 				gpuBackend: spec.gpu === "virgl" ? new VirglGpuBackend(gpuLink, (msg) => post({ t: "log", msg })) : undefined,
 				onOutput,
@@ -490,6 +491,12 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 			return;
 		}
 		instance = vm;
+		if (vm.nn) {
+			// The API (vm.nn) is the owner's too: it hears every change, and what the probe has decided by now.
+			const nn = vm.nn;
+			nn.onChange = () => post({ t: "nn", state: nn.state() });
+			nn.onChange();
+		}
 		const shmDev = vm.kernel.shm;
 		if (spec.shm) {
 			// The API (ShmClient) is the owner's; announcements go there (posted from inside the import).

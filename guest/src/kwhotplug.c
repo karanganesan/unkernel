@@ -6,13 +6,17 @@
  * /usr/lib/kw/rc starts. The guest has no udev, devtmpfs makes every node
  * root's with mode 0600, and rc gives the console user the devices the
  * drivers make at boot; this does the same for the ones a hot-plugged
- * device brings, which are kwusb's (the host's USB devices):
+ * device brings, which are kwusb's (the host's USB devices) and kwnn's
+ * (the host's neural network accelerator, there once the host knows it
+ * can make a WebNN context, and gone when it no longer can):
  *
  *   /dev/bus/usb/BBB/DDD   0666: usbfs, for libusb programs (adb, fastboot,
  *                          dfu-util, openocd, rtl-sdr)
  *   /dev/ttyUSB*           group dialout (where the root has it), 0666, as
  *                          rc gives /dev/ttyACM*: the images' user is not
  *                          in dialout
+ *   /dev/accel/accel*      group render (where the root has it), 0666, as
+ *                          udev's rule for compute accelerators gives them
  *
  * It listens to the kernel's uevents (NETLINK_KOBJECT_UEVENT, group 1: the
  * kernel makes the node before it sends "add") and sets a node's mode on
@@ -38,7 +42,7 @@
 #include <unistd.h>
 #include <linux/netlink.h>
 
-static gid_t dialout = (gid_t)-1;
+static gid_t dialout = (gid_t)-1, render = (gid_t)-1;
 
 /* A usbfs node, by its name under /dev. */
 static int is_usbfs(const char *name)
@@ -64,6 +68,10 @@ static void node(const char *subsystem, const char *devtype, const char *name)
 		if (dialout != (gid_t)-1)
 			chown(path, (uid_t)-1, dialout);
 		chmod(path, 0666);
+	} else if (!strcmp(subsystem, "accel") && !strncmp(name, "accel/accel", 11)) {
+		if (render != (gid_t)-1)
+			chown(path, (uid_t)-1, render);
+		chmod(path, 0666);
 	}
 }
 
@@ -72,6 +80,7 @@ static void scan(void)
 {
 	static const struct { const char *pattern, *subsystem, *devtype; } sets[] = {
 		{ "/dev/bus/usb/*/*", "usb", "usb_device" }, { "/dev/ttyUSB*", "tty", NULL },
+		{ "/dev/accel/accel*", "accel", NULL },
 	};
 	glob_t g;
 	size_t i, j;
@@ -130,6 +139,9 @@ int main(int argc, char **argv)
 	}
 	if (gr)
 		dialout = gr->gr_gid;
+	gr = getgrnam("render");
+	if (gr)
+		render = gr->gr_gid;
 	if (!strcmp(opt, "-1")) {
 		scan();
 		return 0;

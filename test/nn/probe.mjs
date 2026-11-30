@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
-// Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+// Copyright (C) 2026 Karan Ganesan <hey@karanganesan.com>
 // What WebNN (navigator.ml) offers in a headless Chrome on this host: the
 // source of the numbers under "Measured" in .agents/nn.md. No guest and no
 // SDK: Node serves one page, starts Chrome with the WebNN feature on, and

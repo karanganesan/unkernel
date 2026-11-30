@@ -3,16 +3,16 @@
 The kernel side of each host device. Host sides are in js.md, SMP paths
 in smp.md (Devices), imports and IRQ numbers in kernel.md.
 
-Display, input, sound, camera, vsock, shm, kwvirtio, kwserial, kwbt and kwusb are lazy: each
-`_init` import returns < 0 (kwvirtio, kwserial, kwbt, kwusb: <= 0) when the host has no such
+Display, input, sound, camera, vsock, shm, kwvirtio, kwserial, kwbt, kwusb and kwnn are lazy: each
+`_init` import returns < 0 (kwvirtio, kwserial, kwbt, kwusb, kwnn: <= 0) when the host has no such
 device, and then nothing is registered.
 Display, input and sound allocate nothing until a program opens the
 device, and the host is told on open and close; the camera tells the host
 only at STREAMON and STREAMOFF. None of these imports suspends. A new
 device adds only its own imports (diff the module's imports against a
 build without it). The CLI offers vsock by default and display, sound,
-the camera, shm, virtio-gpu, serial ports, Bluetooth and USB on request (`--display`,
-`--sound`, `--camera`, `--shm`, `--gpu`, `--serial`, `--bluetooth`, `--usb`); the page offers all but shm and virtio-gpu.
+the camera, shm, virtio-gpu, serial ports, Bluetooth, USB and the neural network accelerator on request (`--display`,
+`--sound`, `--camera`, `--shm`, `--gpu`, `--serial`, `--bluetooth`, `--usb`, `--nn`); the page offers all but shm, virtio-gpu and the accelerator.
 
 Sizes (lowered kernel): display +37 KiB, input +49 KiB, sound +142 KiB
 (30 KiB of it OSS; capture adds 871 bytes, 2026-11-29), vsock +45 KiB (+15.7 KB gzip), kwshm +6 KiB (+1.8 KB
@@ -739,6 +739,59 @@ whose parent is not a root hub).
   (ESHUTDOWN), a new device in the port; a SuperSpeed and a full-speed
   device; no controller without the option; a restored snapshot's
   ESHUTDOWN).
+
+## kwnn (neural network accelerator)
+
+`drivers/accel/kwnn.c`, UAPI `include/uapi/drm/kwnn_accel.h`, host
+`js/core/nn.ts`: a compute accelerator (`DRIVER_COMPUTE_ACCEL`,
+`/dev/accel/accel0`, `/sys/class/accel/accel0`, DRM driver name `kwnn`)
+on the platform device `kwnn`, behind which is the host's WebNN. The
+driver moves command streams and memory and knows nothing of what is in
+them; nn.md has the design, the command stream and the user-space side.
+
+- Imports (`wasm_driver_nn_*`): `init` (> 0: the host may have an
+  accelerator; <= 0: none, nothing registered or allocated); `status`
+  (bit 0: one is attached; events the read clears: bit 8 jobs to reap,
+  bit 9 attached or detached); `info(buf, max)` (`struct kwnn_hinfo`: the
+  interface version, the largest command stream, buffer count and reply,
+  and a text: what the host is, or why it has no accelerator; 0 before
+  the host knows); `open(ctx)` and `close(ctx)` (a file; after `close`
+  returns the host writes nothing of the file's jobs); `submit(job)` (a
+  `struct kwnn_hjob`, read during the call: ids, the command stream, the
+  buffers as `{addr, len}` segments with read and write flags, where the
+  reply goes and how long it may be; 0 or a negative errno, and the host
+  may complete the job during the call); `reap(done, max)` (16-byte
+  `struct kwnn_hdone` records: ids, status, the reply's length). None
+  suspends; each is called with `kwnn_lock` held.
+- One IRQ, `WASM_IRQ_NN` (15). Its handler hands the host what other
+  CPUs queued, reads the status and reaps in batches of 64; a change of
+  the attach state is left to a work item (on CPU 0), which registers a
+  DRM device when the host has an accelerator and unplugs it
+  (`drm_dev_unplug()`) when it has none, logging why once (`kwnn: no
+  accelerator: ...`). The driver's init queues that work once, for what
+  the host decided before the interrupt had a handler.
+- An open file is a context of the host's (an id from a counter). A job
+  (`DRM_IOCTL_KWNN_SUBMIT`) copies the command stream, pins the pages of
+  its buffers (`pin_user_pages_fast()`, with `FOLL_WRITE` for the ones
+  the host fills; at most 1 GiB a job) and gives the host their
+  addresses as segments, runs of adjacent pages. The pages stay pinned
+  until the job has been waited for (`DRM_IOCTL_KWNN_WAIT`, or the
+  submit with `DRM_KWNN_SUBMIT_WAIT`) or the file is closed; the ones
+  the host could write are marked dirty then. The reply lies in a
+  kernel buffer of the size the caller asked for, copied out by the
+  wait.
+- A submit on the host's CPU reaps at once (no interrupt, no sleep for
+  a job the host finished during the call), and a waiting task asks the
+  host once more before it sleeps. A wait that a signal or a park cycle
+  interrupts does not restart the submit: the ioctl returns 0 with
+  status `-EINPROGRESS`, and `DRM_IOCTL_KWNN_WAIT` (restartable: its
+  timeout is absolute) takes the job later. A job with
+  `DRM_KWNN_SUBMIT_EVENT` sends a `struct drm_kwnn_event_done` (`read()`,
+  `poll()`), for programs with an event loop.
+- No GEM, so the file operations are `DRM_ACCEL_FOPS` without `mmap`.
+- A device unplugged while a file was open keeps its minor until that
+  file is closed: a new one is then `accel1`.
+- kw_defconfig: DRM_ACCEL, DRM_ACCEL_KWNN.
 
 ## 9p (host file systems)
 
