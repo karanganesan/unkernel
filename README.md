@@ -269,8 +269,9 @@ sound](#display-input-and-sound) (kwfb, kwinput, kwsnd), a
 [camera](#display-input-and-sound) (kwcam, V4L2),
 [vsock](#talk-over-vsock) (kwvsock), [shared memory](#share-memory)
 (kwshm), [serial ports](#serial-ports) (kwserial),
-[Bluetooth](#bluetooth) (kwbt, an HCI transport) and a [USB host
-controller](#usb-devices) (kwusb).
+[Bluetooth](#bluetooth) (kwbt, an HCI transport), a [USB host
+controller](#usb-devices) (kwusb) and a [neural network
+accelerator](#neural-networks-browsers-with-webnn) (kwnn).
 
 ### 📊 Benchmarks
 
@@ -627,6 +628,40 @@ kernel's worker opens the device itself where WebUSB works in workers, so
 transfers stay off your thread.
 `FakeUsbBackend` is a test device (the CLI's `--usb`). The page has no USB
 controls yet.
+
+### Neural networks (browsers with WebNN)
+
+```js
+const vm = await createKernel({ nn: true });             // kwnn: /dev/accel/accel0 while this browser has WebNN
+console.log(await vm.nn.ready.catch((e) => e.message));  // what the browser gave, or why the guest has no device
+// in the guest: kwbox nn info, kwbox nn test, kwbox nn gui
+//               python3 -c 'import kwnn; print(kwnn.ML().createContext().description)'
+//               cc app.c $(pkg-config --cflags --libs kwnn)
+```
+
+The guest gets a neural network accelerator the way Linux has one: a
+compute accelerator device, as an NPU's driver registers it, whose jobs
+run on the browser's [WebNN](https://www.w3.org/TR/webnn/), on the host's
+CPU, GPU or NPU. Programs call WebNN's operations by their own names, so
+they get whatever this browser has (95 operations in Chromium 158) and
+neither the kernel nor the SDK lists one. The device is there only while
+the browser can make a WebNN context: without `navigator.ml` (most
+browsers today; Chromium has it behind
+`chrome://flags/#web-machine-learning-neural-network`) the guest has no
+such device, `vm.nn.status` says why, and programs run on the guest's CPU
+as on a machine without an NPU. Tensor data crosses without a copy: the
+browser reads and fills the guest's memory.
+
+Every image has `kwbox nn` (`info`, `test`, `bench`, `blur`, and `gui`: a
+window that blurs a picture on the accelerator beside the same blur in C),
+`libkwnn` with `kwnn.h` for C, and a `kwnn` module for Python with the
+W3C API's names. A 640x480 Gaussian blur took 26 ms through the guest
+against 25 ms on the page's own WebNN and 400 to 500 ms in C on the
+guest's CPU (headless Chromium 158, its CPU backend, 2026-11-30).
+`nn: { fake: true }` puts a JavaScript reference in WebNN's place, which
+is what Node has (the CLI's `--nn`) and what the tests run on. The page
+has Neural networks in Settings and an app (Tools) that opens the window.
+[nn/PROTOCOL.md](nn/PROTOCOL.md) has the command stream.
 
 ### Display, input and sound
 
