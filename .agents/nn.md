@@ -376,18 +376,32 @@ from run to run, so differences of a few percent mean nothing.
   The browser's own copies are the cost: `writeTensor()` 0.6 ms a MiB,
   a read 1.3 ms a MiB into the caller's buffer and 1.9 into a new one.
   Before buffer objects and direct reads the guest's 16 MiB took 53 ms.
-- **A job's round trip** (16 bytes in and out): 150 to 190 us against
-  110 to 120 us on the page's own. Of it 61 to 66 us are inside the
-  submit call, 48 of them the browser's three calls (`writeTensor()`
-  14, `dispatch()` 27, `readTensor()` 7; decoding and parsing the
-  command 4), then 93 to 135 us until the read resolves, and 7 to 9 us
-  until the kernel has reaped. On Node with the stand-in, where the
-  browser's part is next to nothing, the same round trip is 28 us and a
-  job that does nothing 5.5 us from the guest's ioctl to its return, 2.8
-  of them the host's (submit, completion and reap, timed without a
-  kernel; 4.2 before it kept its views of the memory and the parsed
-  messages of a command that comes again, as a program's compute does
-  frame after frame);
+- **A job's round trip** (16 bytes in and out): 135 to 165 us against
+  125 to 145 us on the page's own (medians of runs made in turn; both
+  move by 20 us from run to run). Of it 54 to 58 us are inside the
+  submit call, nearly all of them the browser's three calls
+  (`writeTensor()`, `dispatch()`, `readTensor()`: 35 to 55 us when the
+  page makes them), then 97 to 114 us until the read resolves, and 5 us
+  until the kernel has reaped. While the browser computes the kernel
+  goes to sleep: 9 us from the submit call's return to its idle call,
+  and 15 to 18 us in that call before the thread is the browser's
+  (`poll_oneoff` in `js/core/wasi.ts`, which read the kernel's two
+  subscriptions through objects and BigInts and now reads them as
+  numbers). The browser's own round trip is longer the longer the page
+  waits between two (125 us one after the other, 170 with 100 us
+  between, 290 with 300), so what the guest's path adds to a job's
+  period it pays for twice; what it adds is this sleep and the wake,
+  which a job that is waited for cannot do without.
+  On Node with the stand-in, where the browser's part is next to
+  nothing, the same round trip is 13 to 19 us (28 before what follows)
+  and a job that does nothing 5.5 us from the guest's ioctl to its
+  return. The host's part of a compute job is 1.0 to 1.2 us (submit,
+  completion and reap, timed without a kernel on a WebNN that does
+  nothing: 1.9 to 2.3 before a job of `compute` messages that came
+  before ran without the general loop and its chains of promises, 4.2
+  before the host kept its views of the memory and a command's parsed
+  messages), and the library's 3 us (the command 1.2 to 1.7, the reply
+  1.2 before it knew an inference's reply by its bytes);
   pinning costs 34 ns a page (105 on the SMP kernel; `nntest cost`).
 - **From another CPU than 0** a job goes to CPU 0 by its interrupt, and
   to sleep and be woken there cost more than a short job: 46 to 68 us
@@ -579,6 +593,13 @@ sources.debian.org, pkgs.alpinelinux.org.
     into a new buffer: Measured). One of several segments is gathered
     into a buffer the host keeps, or read into a spare one and
     scattered.
+  - A job of `compute` messages whose command came before (a program's
+    inference, frame after frame; its bands) runs without the general
+    loop (`#quick()`): where every graph has its tensors and every
+    buffer is one piece of its tensor's size, the inputs are written
+    and the graphs dispatched in one pass, and the reads are counted,
+    with no promise made beyond the browser's own. Anything else, a
+    wrong size included, is the general loop's, with its words.
   - Since the browser may still be writing when a file is closed or the
     device goes, a job is completed only once nothing writes for it:
     `NnDevice.abort()` ends one at once, or when its direct reads have
@@ -690,7 +711,7 @@ sources.debian.org, pkgs.alpinelinux.org.
   operations through `__getattr__` (any name in `ctx.operations`),
   buffers from anything with the buffer protocol (`bytes`, `array`,
   `memoryview`, numpy arrays); what is a promise in JavaScript blocks.
-  Every builder call is a job of its own (about 15 us), so what the
+  Every builder call is a job of its own, so what the
   browser refuses is raised where it was asked (`kwnn.Error`, with the
   browser's name and message), and an operand knows its shape at once:
   the call gives its results ids from a `base` and the reply describes
@@ -699,6 +720,24 @@ sources.debian.org, pkgs.alpinelinux.org.
   (the device's memory as a `memoryview`). `python3 -m kwnn` is `kwbox
   nn info` in short. Without an accelerator `createContext()` raises
   `kwnn.NoDevice`.
+  - Python on the guest's CPU is slow (a statement is microseconds), so
+    the module does little for each call. What a program repeats is a
+    job made once (`_Call`): `graph.compute()` for the names it is
+    called with, a tensor's write and read, a dispatch. A call fills in
+    where its buffers are, and memory of `ctx.alloc()` that is passed
+    again is not looked at again. The other jobs share one structure,
+    one room for the command, one JSON encoder and one decoder; a job
+    asked for inside a job (a finalizer's: a builder that is collected)
+    gets its own.
+  - Measured in the guest on the stand-in (2026-11-30, Python 3.14): an
+    inference of a small graph 94 to 160 us in the device's memory and
+    0.3 to 0.5 ms with an `array` in and a `bytearray` out; a tensor's
+    write 36 to 63 us, a dispatch 72 to 89, a read 51 to 67; a builder
+    call 0.9 to 1.2 ms, of which the job is 15 to 30 us and JSON half.
+    Before, each of these was 2.0 to 2.6 ms: every job read its reply
+    through the buffer's `.raw`, a copy of all its room (a megabyte
+    once the context's reply had been read), and made its encoder,
+    decoder, command buffer and structures anew.
 - **In the guest**, all in the kw layer, so in every image
   (`guest/base/build.sh`; kernel/guest.md): `kwbox nn`; the Python module
   at `/usr/lib/kw/python/kwnn.py`, linked into

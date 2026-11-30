@@ -615,6 +615,8 @@ static int64_t now_ns(void)
 }
 
 // What a finished job says: its reply's "ok" list, or NULL with the error set.
+#define REPLY_EMPTY "{\"ok\":[]}"	/* a job whose messages give no result */
+
 static const char *job_reply(kwnn *nn, int status, unsigned len)
 {
 	const char *v, *ve, *e;
@@ -634,6 +636,9 @@ static const char *job_reply(kwnn *nn, int status, unsigned len)
 	nn->reply[len] = 0;
 	if (nn->debug)
 		fprintf(stderr, "kwnn: %9.3f < %.2000s\n", (now_ns() - nn->opened) / 1e6, nn->reply);
+	// What an inference answers, every time: known without a look into it.
+	if (len == sizeof(REPLY_EMPTY) - 1 && !memcmp(nn->reply, REPLY_EMPTY, len))
+		return nn->reply + sizeof("{\"ok\":") - 1;
 	e = nn->reply + len;
 	if (js_get(nn->reply, e, "error", &v, &ve)) {
 		char op[64] = "", name[64] = "", message[384] = "";

@@ -25,12 +25,16 @@ numpy arrays). MLContext.opSupportLimits() is the browser's, as it is.
 
 Beyond WebNN, for speed: MLGraph.compute() (the inputs written, a
 dispatch and the outputs read in one job), and MLContext.alloc() (memory of
-the device, which the browser reads and fills in place).
+the device, which the browser reads and fills in place). What a program
+does again and again (an inference, a tensor's write, read or dispatch) is
+a job made once: the guest's CPU is software, and Python on it takes
+longer to make a job than the job takes.
 
 kwnn.available() says whether there is an accelerator: there is none in a
 browser without WebNN (most, today), and kwnn.ML().createContext() then
 raises kwnn.NoDevice.
 """
+import array
 import ctypes
 import errno
 import fcntl
@@ -115,6 +119,14 @@ _QUERY, _SUBMIT, _WAIT, _BO_CREATE, _BO_OFFSET = (_iowr(0x40 + i, s) for i, s in
 _READ, _WRITE = 1, 2
 _SUBMIT_WAIT = 1
 _FOREVER = (1 << 63) - 1
+_ROOM = 4096  # for the reply of a job that gives no long one
+_OK = b'{"ok":[]}'  # the reply of a job whose messages give no result: an inference's, every time
+_OK_LEN, _OK_HEAD = len(_OK), int.from_bytes(_OK[:8], "little")
+# JSON by one encoder and one decoder kept: json.dumps() with separators makes an encoder for every call, and
+# json.loads() of bytes looks for their encoding first, each a few hundred microseconds on the guest's CPU.
+_encode = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False).encode
+_decode = json.JSONDecoder().decode
+_CALLS = 64  # the prepared jobs a graph keeps (one for each way it is called) before it starts over
 
 
 def _driver(fd):
@@ -158,6 +170,14 @@ def available():
 
 def _address(data, writable):
     """(address, size, what to keep alive) of anything with the buffer protocol."""
+    kind = type(data)
+    if kind is bytearray or kind is array.array:
+        # The usual ones, without a memoryview made for the question (what is kept holds the object as it is: it cannot be resized meanwhile).
+        n = len(data) if kind is bytearray else len(data) * data.itemsize
+        if n == 0:
+            raise Error("no data", "TypeError")
+        keep = ctypes.c_char.from_buffer(data)
+        return ctypes.addressof(keep), n, keep
     m = memoryview(data)
     if not m.contiguous:
         raise Error("the data is not contiguous", "TypeError")
@@ -197,6 +217,77 @@ def _plain(v):
     raise Error(f"not a WebNN argument: {v!r}", "TypeError")
 
 
+class _Call:
+    """A job made once and run again and again: its command and structures
+    are kept, and a run fills in where its buffers are. For what a program
+    repeats (an inference, a tensor's write or read), since Python on the
+    guest's CPU takes longer to make such a job than the job takes."""
+
+    __slots__ = ("ctx", "cmd", "bufs", "flags", "submit", "last", "reply", "head")
+
+    def __init__(self, ctx, messages, flags):
+        cmd = _encode(messages).encode()
+        n = len(flags)
+        self.ctx, self.flags = ctx, flags
+        self.cmd = ctypes.create_string_buffer(cmd, len(cmd))
+        self.bufs = (_Buf * max(n, 1))()
+        for i, f in enumerate(flags):
+            self.bufs[i].flags = f
+        #: The buffers of the last run whose place cannot have changed since (run()).
+        self.last = [None] * n
+        self.reply = self.head = None
+        self.submit = _Submit(cmd=ctypes.addressof(self.cmd), bufs=ctypes.addressof(self.bufs) if n else 0, cmd_size=len(cmd),
+                              nbufs=n, reply_size=_ROOM, flags=_SUBMIT_WAIT)
+
+    def run(self, *groups):
+        """Run the job with these buffers (iterables of them, in the job's order) and wait for it."""
+        ctx, bufs, last, s = self.ctx, self.bufs, self.last, self.submit
+        if ctx._fd < 0:
+            raise Error("the context is destroyed", "InvalidStateError")
+        keep, i = None, 0
+        for group in groups:
+            for data in group:
+                # The same object as last time, of a kind that stays where it is: nothing to find out.
+                if data is not last[i]:
+                    b, kind = bufs[i], type(data)
+                    region = ctx._region(data) if kind is memoryview else None
+                    if region:
+                        # The device's memory: mapped for as long as the context lives.
+                        b.handle, b.ptr, b.size = region
+                        last[i] = data
+                    else:
+                        b.ptr, b.size, k = _address(data, self.flags[i] == _WRITE)
+                        b.handle = 0
+                        # (bytes cannot change and are kept here; anything else may be resized after the run)
+                        last[i] = data if kind is bytes else None
+                        if kind is not bytes:
+                            if keep is None:
+                                keep = []
+                            keep.append(k)
+                i += 1
+        if i != len(last):
+            raise Error(f"the job takes {len(last)} buffers, not {i}", "TypeError")
+        if ctx._busy:
+            # A job inside a job (a finalizer's): by the long way, with structures of its own.
+            return ctx._job(_decode(self.cmd.raw.decode()), [(d, self.flags[j]) for j, d in enumerate(d for g in groups for d in g)])
+        if self.reply is not ctx._reply:
+            self.reply = ctx._reply
+            s.reply = ctypes.addressof(ctx._reply)
+            self.head = ctypes.c_uint64.from_buffer(ctx._reply)
+        ctx._busy = True
+        try:
+            try:
+                fcntl.ioctl(ctx._fd, _SUBMIT, s)
+            except OSError as e:
+                raise ctx._refused(e) from None
+            # The reply of a job that gives nothing, seen by its length and its first eight bytes; anything else the long way.
+            if s.status or s.reply_len != _OK_LEN or self.head.value != _OK_HEAD:
+                return ctx._done(s.status, s.reply_len, s.job, _ROOM, ctx._reply)
+            return None
+        finally:
+            ctx._busy = False
+
+
 class ML:
     """navigator.ml."""
 
@@ -212,6 +303,12 @@ class MLContext:
         self._next = 0
         self._regions = []
         self._reply = ctypes.create_string_buffer(65536)
+        self._cmd = ctypes.create_string_buffer(4096)
+        self._room = _ROOM
+        # A job is out (and how many jobs were asked for meanwhile, by finalizers: those get structures of their own).
+        self._busy, self._nested = False, 0
+        # The job structure of _job(), kept: only what differs from the job before is set.
+        self._submit = _Submit(cmd=ctypes.addressof(self._cmd), reply=ctypes.addressof(self._reply), reply_size=_ROOM, flags=_SUBMIT_WAIT)
         try:
             info = _Info()
             fcntl.ioctl(self._fd, _QUERY, _Query(type=0, size=ctypes.sizeof(info), pointer=ctypes.addressof(info)))
@@ -234,6 +331,7 @@ class MLContext:
         self._types = r["types"]
         #: The operations MLGraphBuilder has here, sorted.
         self.operations = r["operations"]
+        self._has = frozenset(self.operations)
         #: MLContext.accelerated, or None where the browser does not say.
         self.accelerated = r.get("accelerated")
 
@@ -243,53 +341,90 @@ class MLContext:
         self._next += 1
         return self._next
 
-    def _job(self, messages, bufs=(), room=4096):
+    def _job(self, messages, bufs=(), room=_ROOM):
         """Run a job and wait for it: the results of its messages."""
         if self._fd < 0:
             raise Error("the context is destroyed", "InvalidStateError")
-        cmd = json.dumps(messages, separators=(",", ":"), ensure_ascii=False).encode()
-        if len(self._reply) < room + 1:
-            self._reply = ctypes.create_string_buffer(room + 1)
-        keep, n = [], len(bufs)
-        array = (_Buf * max(n, 1))()
-        for i, (data, flags) in enumerate(bufs):
-            region = self._region(data) if isinstance(data, memoryview) else None
-            if region:
-                array[i] = _Buf(ptr=region[1], size=region[2], flags=flags, handle=region[0])
-                continue
-            addr, size, k = _address(data, flags == _WRITE)
-            keep.append(k)
-            array[i] = _Buf(ptr=addr, size=size, flags=flags)
-        c = ctypes.create_string_buffer(cmd, len(cmd))
-        s = _Submit(cmd=ctypes.addressof(c), bufs=ctypes.addressof(array) if n else 0, reply=ctypes.addressof(self._reply),
-                    cmd_size=len(cmd), nbufs=n, reply_size=room, flags=_SUBMIT_WAIT)
+        cmd = _encode(messages).encode()
+        length = len(cmd)
+        # The structures kept for jobs, unless this is a job inside a job (a finalizer's, say a builder's that is
+        # collected meanwhile): that one gets its own, reply included.
+        nested = self._busy
+        if nested:
+            self._nested += 1
+            reply = ctypes.create_string_buffer(room + 1)
+            command = ctypes.create_string_buffer(cmd, length)
+            s = _Submit(cmd=ctypes.addressof(command), reply=ctypes.addressof(reply), reply_size=room, flags=_SUBMIT_WAIT)
+        else:
+            s = self._submit
+            if room != self._room:
+                if len(self._reply) < room + 1:
+                    self._reply = ctypes.create_string_buffer(room + 1)
+                    s.reply = ctypes.addressof(self._reply)
+                s.reply_size = self._room = room
+            # The command in room that is kept (a buffer made for each job costs more than the copy).
+            if length > len(self._cmd):
+                self._cmd = ctypes.create_string_buffer(2 * length)
+                s.cmd = ctypes.addressof(self._cmd)
+            reply = self._reply
+        self._busy = True
         try:
-            fcntl.ioctl(self._fd, _SUBMIT, s)
-        except OSError as e:
-            if e.errno == errno.ENODEV:
-                raise Error("the accelerator went away (the host's WebNN context can no longer be made)", "InvalidStateError") from None
-            raise Error(f"submit: {e.strerror}", "OSError") from None
-        status, length = s.status, s.reply_len
+            if not nested:
+                ctypes.memmove(self._cmd, cmd, length)
+            keep, n = [], len(bufs)
+            if n:
+                table = (_Buf * n)()
+                for i, (data, flags) in enumerate(bufs):
+                    region = self._region(data) if isinstance(data, memoryview) else None
+                    if region:
+                        table[i] = _Buf(ptr=region[1], size=region[2], flags=flags, handle=region[0])
+                        continue
+                    addr, size, k = _address(data, flags == _WRITE)
+                    keep.append(k)
+                    table[i] = _Buf(ptr=addr, size=size, flags=flags)
+                s.bufs, s.nbufs = ctypes.addressof(table), n
+            elif s.nbufs:
+                s.bufs = s.nbufs = 0
+            s.cmd_size = length
+            try:
+                fcntl.ioctl(self._fd, _SUBMIT, s)
+            except OSError as e:
+                raise self._refused(e) from None
+            return self._done(s.status, s.reply_len, s.job, room, reply)
+        finally:
+            self._busy = nested
+
+    def _refused(self, e):
+        """The Error for a submit the device refused."""
+        if e.errno == errno.ENODEV:
+            return Error("the accelerator went away (the host's WebNN context can no longer be made)", "InvalidStateError")
+        return Error(f"submit: {e.strerror}", "OSError")
+
+    def _done(self, status, length, job, room, reply):
+        """A submitted job's end: the results of its messages, from its reply in `reply`."""
         while status == -errno.EINPROGRESS:
             # A signal ended the wait; the job went on.
-            w = _Wait(reply=ctypes.addressof(self._reply), timeout_ns=_FOREVER, job=s.job, reply_size=room)
+            w = _Wait(reply=ctypes.addressof(reply), timeout_ns=_FOREVER, job=job, reply_size=room)
             try:
                 fcntl.ioctl(self._fd, _WAIT, w)
             except InterruptedError:
                 continue
             status, length = w.status, w.reply_len
-        del keep
         if status == -errno.ENODEV:
             raise Error("the accelerator went away (the host's WebNN context can no longer be made)", "InvalidStateError")
         if status == -errno.EIO:
             raise Error("the context was lost", "InvalidStateError")
         if status:
             raise Error(f"the job failed: {os.strerror(-status)}", "OSError")
-        reply = json.loads(self._reply.raw[:min(length, room)])
-        if "error" in reply:
-            e = reply["error"]
+        # (the reply's bytes alone: the buffer's .raw is a copy of all its room, a megabyte after the context's reply)
+        text = reply[:min(length, room)]
+        if text == _OK:
+            return []
+        answer = _decode(text.decode())
+        if "error" in answer:
+            e = answer["error"]
             raise Error(e.get("message", ""), e.get("name", "Error"), e.get("op", ""))
-        return reply["ok"]
+        return answer["ok"]
 
     def _region(self, view):
         """(handle, offset, size) if the memoryview lies in memory of alloc()."""
@@ -315,17 +450,29 @@ class MLContext:
         return t
 
     def writeTensor(self, tensor, data):
-        self._job([{"op": "write", "tensor": tensor._id, "buf": 0}], [(data, _READ)])
+        call = tensor._write
+        if call is None:
+            call = tensor._write = _Call(self, [{"op": "write", "tensor": tensor._id, "buf": 0}], [_READ])
+        call.run((data,))
 
     def readTensor(self, tensor, outputData=None):
         """The tensor's bytes; into outputData if given (then None)."""
         out = bytearray(tensor._size) if outputData is None else outputData
-        self._job([{"op": "read", "tensor": tensor._id, "buf": 0}], [(out, _WRITE)])
+        call = tensor._read
+        if call is None:
+            call = tensor._read = _Call(self, [{"op": "read", "tensor": tensor._id, "buf": 0}], [_WRITE])
+        call.run((out,))
         return bytes(out) if outputData is None else None
 
     def dispatch(self, graph, inputs, outputs):
-        self._job([{"op": "dispatch", "graph": graph._id, "inputs": {k: t._id for k, t in inputs.items()},
-                    "outputs": {k: t._id for k, t in outputs.items()}}])
+        key = (tuple(inputs.items()), tuple(outputs.items()))
+        call = graph._calls.get(key)
+        if call is None:
+            if len(graph._calls) >= _CALLS:
+                graph._calls.clear()
+            call = graph._calls[key] = _Call(self, [{"op": "dispatch", "graph": graph._id, "inputs": {k: t._id for k, t in inputs.items()},
+                                                     "outputs": {k: t._id for k, t in outputs.items()}}], [])
+        call.run()
 
     def destroy(self):
         if self._fd >= 0:
@@ -404,8 +551,11 @@ class MLTensor:
         self.dataType, self.shape = descriptor["dataType"], list(descriptor["shape"])
         self.readable, self.writable = bool(descriptor.get("readable")), bool(descriptor.get("writable"))
         self._size = context.sizeOf(descriptor)
+        # Its write and its read as prepared jobs (_Call), made when first used.
+        self._write = self._read = None
 
     def destroy(self):
+        self._write = self._read = None
         self._context._job([{"op": "destroy", "ids": [self._id]}])
 
 
@@ -418,19 +568,35 @@ class MLGraph:
         self.devices = info.get("devices")
         #: The time build() took in the browser, in ms.
         self.buildMs = info.get("buildMs")
+        # Its jobs as they were asked for before (_Call), by the names or tensors they were asked with.
+        self._calls = {}
+        self._sizes = None
 
     def compute(self, inputs, outputs=None):
         """One inference in one job: the inputs written, a dispatch, the
         outputs read. `outputs` maps names to writable buffers to fill; left
-        out, every output comes back as a bytearray. Returns the outputs."""
+        out, every output comes back as a bytearray. Returns the outputs.
+        The job is made once for the names it is called with, and memory
+        of MLContext.alloc() that is passed again is not looked at again,
+        so an inference in a loop costs little more than its ioctl."""
         if outputs is None:
-            outputs = {name: bytearray(self._context.sizeOf(d)) for name, d in self.outputs.items()}
-        bufs = [(data, _READ) for data in inputs.values()] + [(data, _WRITE) for data in outputs.values()]
-        self._context._job([{"op": "compute", "graph": self._id, "inputs": {name: i for i, name in enumerate(inputs)},
-                             "outputs": {name: len(inputs) + i for i, name in enumerate(outputs)}}], bufs)
+            if self._sizes is None:
+                self._sizes = {name: self._context.sizeOf(d) for name, d in self.outputs.items()}
+            outputs = {name: bytearray(n) for name, n in self._sizes.items()}
+        key = (tuple(inputs), tuple(outputs))
+        call = self._calls.get(key)
+        if call is None:
+            if len(self._calls) >= _CALLS:
+                self._calls.clear()
+            n = len(inputs)
+            call = self._calls[key] = _Call(self._context, [{"op": "compute", "graph": self._id, "inputs": {name: i for i, name in enumerate(inputs)},
+                                                           "outputs": {name: n + i for i, name in enumerate(outputs)}}],
+                                            [_READ] * n + [_WRITE] * len(outputs))
+        call.run(inputs.values(), outputs.values())
         return outputs
 
     def destroy(self):
+        self._calls = {}
         self._context._job([{"op": "destroy", "ids": [self._id]}])
 
 
@@ -467,7 +633,7 @@ class MLGraphBuilder:
         return MLGraph(self._context, ident, info)
 
     def __getattr__(self, name):
-        if name.startswith("_") or name not in self._context.operations:
+        if name.startswith("_") or name not in self._context._has:
             raise AttributeError(f"this browser's MLGraphBuilder has no {name}")
 
         def operation(*args):

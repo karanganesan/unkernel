@@ -257,7 +257,7 @@ describe("kwnn", { skip: noDriver }, () => {
 			await device(vm);
 			const r = await vm.exec("sh", ["-c", python("/mnt/t/kwnn_test.py")]);
 			t.diagnostic(r.stdout);
-			assert.match(r.stdout, /^kwnn python: 17 passed, 0 skipped, 0 failure\(s\)$/m, r.stdout + r.stderr);
+			assert.match(r.stdout, /^kwnn python: 23 passed, 0 skipped, 0 failure\(s\)$/m, r.stdout + r.stderr);
 			assert.equal(r.exitCode, 0);
 			const info = await vm.exec("sh", ["-c", python("-m kwnn")]);
 			assert.match(info.stdout, /^host +FakeMl/m, info.stdout + info.stderr);

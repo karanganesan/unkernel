@@ -613,6 +613,60 @@ test("nn: a tensor read goes straight into the guest's memory, or through a spar
 	assert.equal(m.dev.inFlight, 0);
 });
 
+test("nn: an inference that comes again runs the quick way, with the same answers and the same errors", async () => {
+	const m = machine();
+	await m.context();
+	// Two graphs, as a program that cuts its work in two: y = x + x and z = x * x.
+	for (const [base, name, out] of [[1, "add", "y"], [5, "mul", "z"]] as const) {
+		await m.run(1, [
+			{ op: "builder", id: base },
+			{ op: "input", b: base, id: base + 1, name: "x", desc: { dataType: "float32", shape: [2] } },
+			{ op: "call", b: base, id: base + 2, name, args: [$(base + 1), $(base + 1)] },
+			{ op: "build", b: base, id: base + 3, outputs: { [out]: base + 2 } },
+		]);
+	}
+	const both = [{ op: "compute", graph: 4, inputs: { x: 0 }, outputs: { y: 1 } }, { op: "compute", graph: 8, inputs: { x: 2 }, outputs: { z: 3 } }];
+	const bufs = (i: number, n = 2) => [{ read: f32(i, -i) }, { write: 8 }, { read: new Float32Array(n).fill(i) }, { write: 8 }];
+	// The first time the graphs' tensors are made (the general way); from then on the same bytes come again.
+	for (let i = 1; i <= 4; i++) {
+		const before = { ...m.host.stats };
+		const r = await m.run(1, both, bufs(i));
+		assert.deepEqual([asF32(r.bytes(1)), asF32(r.bytes(3))], [[2 * i, -2 * i], [i * i, i * i]], `run ${i}`);
+		assert.deepEqual([m.host.stats.messages - before.messages, m.host.stats.dispatches - before.dispatches, m.host.stats.tensorBytesIn - before.tensorBytesIn, m.host.stats.tensorBytesOut - before.tensorBytesOut], [2, 2, 16, 16]);
+	}
+	// What is not the plain case is the general way's, in its words: a buffer of another size, one in pieces.
+	await assert.rejects(m.run(1, both, bufs(1, 3)), /input x takes 8 bytes, the buffer has 12/);
+	const pieces = await m.run(1, both, [{ read: f32(3, 4), segs: [4, 4] }, { write: 8, segs: [3, 5] }, { read: f32(5, 6) }, { write: 8 }]);
+	assert.deepEqual([asF32(pieces.bytes(1)), asF32(pieces.bytes(3))], [[6, 8], [25, 36]]);
+	// A call of the browser's that throws, and a read that fails: the job's error, once the reads asked for have settled.
+	const ctx = (m.ml as FakeMl).contexts.at(-1)!;
+	const dispatch = ctx.dispatch, readTensor = ctx.readTensor;
+	let calls = 0;
+	ctx.dispatch = function (this: unknown, ...a: Parameters<typeof dispatch>) {
+		if (++calls === 2) throw new TypeError("the second dispatch is refused");
+		return dispatch.apply(this as never, a);
+	};
+	const failed = m.host.stats.failed, refused = m.host.stats.refused.compute ?? 0;
+	let d = await m.done(m.submit(1, both, bufs(7)));
+	assert.deepEqual([d.status, d.reply?.error], [0, { index: 1, op: "compute", name: "TypeError", message: "the second dispatch is refused" }]);
+	assert.deepEqual([m.host.stats.failed - failed, m.host.stats.refused.compute! - refused, m.dev.inFlight], [1, 1, 0]);
+	ctx.dispatch = dispatch;
+	calls = 0;
+	ctx.readTensor = function (this: unknown, ...a: Parameters<typeof readTensor>) {
+		return ++calls === 1 ? Promise.reject(new RangeError("this read fails")) : readTensor.apply(this as never, a);
+	};
+	d = await m.done(m.submit(1, both, bufs(8)));
+	assert.deepEqual([d.status, d.reply?.error, m.dev.inFlight], [0, { index: -1, op: "read", name: "RangeError", message: "this read fails" }, 0]);
+	ctx.readTensor = readTensor;
+	// And on: the next one is whole again; a graph that is gone is said by the general way.
+	const again = await m.run(1, both, bufs(9));
+	assert.deepEqual([asF32(again.bytes(1)), asF32(again.bytes(3))], [[18, -18], [81, 81]]);
+	await m.run(1, [{ op: "destroy", ids: [8] }]);
+	d = await m.done(m.submit(1, both, bufs(2)));
+	assert.deepEqual([d.reply?.error?.index, d.reply?.error?.op, /no graph 8/.test(d.reply?.error?.message ?? "")], [1, "compute", true]);
+	assert.equal(m.dev.inFlight, 0);
+});
+
 test("nn: a lost context fails its file and the device is probed again", async () => {
 	const m = machine();
 	await m.context();

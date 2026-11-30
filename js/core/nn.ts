@@ -144,9 +144,10 @@ export interface NnJob {
 	 * Where the command's parsed messages are kept when the same bytes may
 	 * come again (a program's compute, frame after frame): the job that
 	 * parses fills it, the next with the same command reads it. Nothing
-	 * writes to a message.
+	 * writes to a message. `quick`: the messages as NnHost runs them when
+	 * they are all `compute` (null: they are not).
 	 */
-	parsed?: { msgs: unknown };
+	parsed?: { msgs: unknown; quick?: unknown };
 	bufs: NnBuf[];
 	replyAt: number;
 	replyMax: number;
@@ -460,21 +461,21 @@ export class NnDevice {
 				const mem = this.#u8(), dv = this.#dv;
 				const at = Number(ptr);
 				const ctx = dv.getUint32(at, true), id = dv.getUint32(at + 4, true);
-				const cmdAt = Number(dv.getBigUint64(at + 8, true)), cmdLen = dv.getUint32(at + 16, true);
-				const nbufs = dv.getUint32(at + 20, true), bufsAt = Number(dv.getBigUint64(at + 24, true));
-				const replyAt = Number(dv.getBigUint64(at + 32, true)), replyMax = dv.getUint32(at + 40, true);
+				const cmdAt = u64(dv, at + 8), cmdLen = dv.getUint32(at + 16, true);
+				const nbufs = dv.getUint32(at + 20, true), bufsAt = u64(dv, at + 24);
+				const replyAt = u64(dv, at + 32), replyMax = dv.getUint32(at + 40, true);
 				if (cmdLen > NN_MAX_CMD || nbufs > NN_MAX_BUFS || replyMax > NN_MAX_REPLY) return -EINVAL;
 				const key = ctx * 0x100000000 + id;
 				if (this.#jobs.has(key)) return -EBUSY;
 				const bufs: NnBuf[] = [];
 				for (let i = 0; i < nbufs; i++) {
 					const o = bufsAt + i * NN_HBUF_SIZE;
-					const segsAt = Number(dv.getBigUint64(o, true)), nsegs = dv.getUint32(o + 8, true);
-					const flags = dv.getUint32(o + 12, true), size = Number(dv.getBigUint64(o + 16, true));
+					const segsAt = u64(dv, o), nsegs = dv.getUint32(o + 8, true);
+					const flags = dv.getUint32(o + 12, true), size = u64(dv, o + 16);
 					const segs: Array<[number, number]> = [];
 					let total = 0;
 					for (let s = 0; s < nsegs; s++) {
-						const addr = Number(dv.getBigUint64(segsAt + s * NN_HSEG_SIZE, true)), len = Number(dv.getBigUint64(segsAt + s * NN_HSEG_SIZE + 8, true));
+						const addr = u64(dv, segsAt + s * NN_HSEG_SIZE), len = u64(dv, segsAt + s * NN_HSEG_SIZE + 8);
 						segs.push([addr, len]);
 						total += len;
 					}
@@ -755,6 +756,46 @@ interface Message {
 }
 
 const REPLY_EMPTY = textEncoder.encode('{"ok":[]}');
+
+/** A `compute` message as #quick() runs it: the graph's id, and its inputs and outputs by name, with their buffers' indexes and their keys in GraphIo.sizes. */
+interface QuickStep {
+	graph: number;
+	ins: string[];
+	inKeys: string[];
+	inBufs: number[];
+	outs: string[];
+	outKeys: string[];
+	outBufs: number[];
+}
+
+/** The messages of a job as QuickSteps where they are all `compute` messages of the usual form, else null. */
+function quickSteps(msgs: Message[]): QuickStep[] | null {
+	if (!msgs.length || msgs.length > 64) return null;
+	const steps: QuickStep[] = [];
+	const side = (map: unknown, prefix: string, names: string[], keys: string[], bufs: number[]): boolean => {
+		if (map === undefined) return true;
+		if (!map || typeof map !== "object" || Array.isArray(map)) return false;
+		for (const [name, index] of Object.entries(map as Record<string, unknown>)) {
+			if (typeof index !== "number") return false;
+			names.push(name);
+			keys.push(prefix + name);
+			bufs.push(index);
+		}
+		return true;
+	};
+	for (const m of msgs) {
+		if (!m || typeof m !== "object" || m.op !== "compute" || typeof m.graph !== "number") return null;
+		const s: QuickStep = { graph: m.graph, ins: [], inKeys: [], inBufs: [], outs: [], outKeys: [], outBufs: [] };
+		if (!side(m.inputs, "i:", s.ins, s.inKeys, s.inBufs) || !side(m.outputs, "o:", s.outs, s.outKeys, s.outBufs)) return null;
+		steps.push(s);
+	}
+	return steps;
+}
+
+/** A 64-bit field of the kernel's (an address or a size, below 2^53) without a BigInt made for it. */
+function u64(dv: DataView, at: number): number {
+	return dv.getUint32(at, true) + dv.getUint32(at + 4, true) * 0x100000000;
+}
 const NOT_OPERATIONS = new Set(["constructor", "build", "input", "constant"]);
 
 function errorName(e: unknown): string {
@@ -964,7 +1005,97 @@ export class NnHost implements Nn, NnEnd {
 			return;
 		}
 		c.running = true;
+		// A program's inference, frame after frame, is the same compute messages again: run without the general loop.
+		const parsed = job.parsed;
+		if (parsed) {
+			if (parsed.quick === undefined) parsed.quick = quickSteps(msgs);
+			if (parsed.quick && this.#quick(c, job, parsed.quick as QuickStep[])) return;
+		}
 		this.#run(c, job, msgs, 0, [], []);
+	}
+
+	/**
+	 * A job of `compute` messages in the plain case, which is the usual
+	 * one: every graph has its tensors (it was computed before) and every
+	 * buffer is one piece of guest memory of its tensor's size. Each
+	 * message's inputs are written and it is dispatched, all before any
+	 * read is waited for; the reads go into the guest's memory and are
+	 * counted, with no promise made beyond the browser's own. Does the
+	 * same as #run() for these messages, failures included. False, with
+	 * nothing done, where it is not the plain case: #run() takes it.
+	 */
+	#quick(c: Ctx, job: NnJob, steps: QuickStep[]): boolean {
+		const dev = this.device, ml = c.ml, bufs = job.bufs;
+		if (!dev || !ml) return false;
+		for (let n = 0; n < steps.length; n++) {
+			const s = steps[n]!, g = c.objs.get(s.graph);
+			if (!g || g.kind !== "graph" || !g.io) return false;
+			const io = g.io;
+			for (let i = 0; i < s.ins.length; i++) {
+				const b = bufs[s.inBufs[i]!];
+				if (!b || !(b.flags & NN_BUF_READ) || b.segs.length !== 1 || !io.inputs[s.ins[i]!] || b.size !== io.sizes[s.inKeys[i]!]) return false;
+			}
+			for (let i = 0; i < s.outs.length; i++) {
+				const b = bufs[s.outBufs[i]!];
+				if (!b || !(b.flags & NN_BUF_WRITE) || b.segs.length !== 1 || !io.outputs[s.outs[i]!] || b.size !== io.sizes[s.outKeys[i]!]) return false;
+			}
+		}
+		// Reads asked for and not settled, and one for this loop, so that the job does not end inside it.
+		let left = 1;
+		let failure: { index: number; op: string; name: string; message: string } | undefined;
+		let failed = false;
+		const settle = (): void => {
+			if (--left) return;
+			if (failure && !failed) this.#count(failure.op);
+			this.#finish(c, job, failure ? { error: failure } : undefined);
+		};
+		const read = (): void => {
+			dev.settled(job);
+			settle();
+		};
+		const unread = (e: unknown): void => {
+			failure ??= { index: -1, op: "read", name: errorName(e), message: errorMessage(e) };
+			read();
+		};
+		for (let n = 0; n < steps.length; n++) {
+			const s = steps[n]!;
+			try {
+				this.#stats.messages++;
+				const g = c.objs.get(s.graph) as Extract<Obj, { kind: "graph" }>, io = g.io!;
+				for (let i = 0; i < s.ins.length; i++) {
+					const data = this.#bytes(job, s.inBufs[i]);
+					this.#stats.tensorBytesIn += data.length;
+					ml.writeTensor(io.inputs[s.ins[i]!]!, data);
+				}
+				ml.dispatch(g.graph, io.inputs, io.outputs);
+				this.#stats.dispatches++;
+				for (let i = 0; i < s.outs.length; i++) {
+					const size = io.sizes[s.outKeys[i]!]!;
+					this.#stats.tensorBytesOut += size;
+					const view = dev.direct(job, s.outBufs[i]!, size);
+					if (!view) throw new StreamError(`buffer ${s.outBufs[i]} is not one the job gave to write`);
+					let p: Promise<unknown>;
+					try {
+						p = ml.readTensor(io.outputs[s.outs[i]!]!, view);
+					} catch (e) {
+						dev.settled(job);
+						throw e;
+					}
+					left++;
+					p.then(read, unread);
+				}
+			} catch (e) {
+				// As a message of #run() fails: the job ends with this, once the reads already asked for have settled.
+				this.#count("compute");
+				this.#stats.failed++;
+				failure = { index: n, op: "compute", name: errorName(e), message: errorMessage(e) };
+				failed = true;
+				break;
+			}
+		}
+		this.#next(c);
+		settle();
+		return true;
 	}
 
 	/**
