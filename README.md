@@ -656,12 +656,13 @@ Every image has `kwbox nn` (`info`, `test`, `bench`, `blur`, `devices`, and
 `gui`: a window that blurs a picture on the accelerator beside the same
 blur in C; `-d cpu|gpu|npu` asks the browser for a kind of device),
 `libkwnn` with `kwnn.h` for C, and a `kwnn` module for Python with the
-W3C API's names. A 640x480 Gaussian blur took 9 ms through the guest, the
-same graph 8.5 ms on the page's own WebNN, and the same blur 400 to 450 ms
-in C on the guest's CPU; the window makes 172 blurs a second of its
-picture (headless Chromium 158, its CPU backend, 2026-11-30). The tool
-builds the blur's graph the way that runs fastest on the device it finds,
-by trying them.
+W3C API's names. A 640x480 Gaussian blur took 6 ms through the guest, the
+same graphs 6 ms on the page's own WebNN, and the same blur 420 to 450 ms
+in C on the guest's CPU; the window makes 260 blurs a second of its
+picture (headless Chromium 158, its CPU backend, 4 vCPUs, 2026-11-30).
+The tool builds the blur's graph the way that runs fastest on the device
+it finds, and cuts the picture into as many bands, a graph each, as are
+fastest there, by trying them.
 `nn: { fake: true }` puts a JavaScript reference in WebNN's place, which
 is what Node has (the CLI's `--nn`) and what the tests run on. The page
 has Neural networks in Settings and an app (Tools) that opens the window.

@@ -13,16 +13,22 @@
  *
  *   Blur   a picture and its Gaussian blur, computed by the accelerator as
  *          a WebNN graph (kwnn-tool.h: bytes in, two convolutions, bytes
- *          out, built the way that measures fastest on this device).
- *          Left and Right, or the slider, change sigma (the graphs of the
- *          last six kernels are kept); Space lets the picture drift,
- *          blurred again for every frame, and counts the frames; C
+ *          out, built the way and in as many bands of the picture, a
+ *          graph each, as measure fastest on this device).
+ *          Left and Right, or the slider, change sigma (the graphs of
+ *          twelve kernels are kept, and those of the sigmas next to the
+ *          current one are built while the window has nothing to do, so
+ *          that a step waits for its blur alone, and sends no picture:
+ *          the graphs hold it); Space lets the picture
+ *          drift, blurred again for every frame, and counts the frames; C
  *          computes the same blur in C on the guest's CPU, a few rows at
  *          a time, and compares time and result. Every blur is a job not
  *          waited for: the window stays live and takes the job's event
  *          from the device's file with poll(). While the picture drifts
  *          two are in flight, so that the accelerator never waits for the
- *          window, and only what changed is drawn.
+ *          window. Only what changed is drawn, and the pictures are kept
+ *          as the display's pixels: a blur goes from the device's memory
+ *          to the display by rows.
  *   Test   the tool's tests (kwnn.c: operations by name, constants,
  *          tensors, events, what the browser refuses), one line each;
  *          R runs them again.
@@ -36,10 +42,13 @@
  * and the blur runs in C alone.
  *
  * The picture is the tool's generated one unless a PPM is given; it is
- * blurred at --size (default: what fits the display, at most 640x400).
+ * blurred at --size (default: what the blur page has room for, at most
+ * 640x400) and shown at a whole multiple of its size, or shrunk to fit.
  * --log prints what happens, a line each starting "kwnn gui: " (ready, the
- * slider's box, each blur's time, the C blur's, the tests' counts), for the
- * tests (test/nn/gui-check.mjs, test/nn/check.mjs --gui).
+ * slider's box, each blur's time and, after a change of sigma, the time
+ * from that input to the blur on the display, the graphs built ahead, the
+ * C blur's time, the tests' counts), for the tests
+ * (test/nn/gui-check.mjs, test/nn/check.mjs --gui).
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -111,8 +120,12 @@ static struct input_absinfo abs_x, abs_y;
 static struct termios tty_saved;
 static volatile sig_atomic_t quit;
 static int px, py, pdown, pclick;	/* the pointer, its button, a press since the last look */
-/* What of the window is stale: all of it, or on the blur page its two pictures, what it says under the slider; and the pointer's place. */
-enum { D_ALL = 1, D_PICTURES = 2, D_STATUS = 4, D_POINTER = 8 };
+/*
+ * What of the window is stale: all of it, or on the blur page its two
+ * pictures, the blur alone, the slider, what it says under the slider; and
+ * the pointer's place.
+ */
+enum { D_ALL = 1, D_PICTURES = 2, D_STATUS = 4, D_POINTER = 8, D_RESULT = 16, D_SLIDER = 32 };
 static int dirty = D_ALL;
 
 static double now_ms(void)
@@ -141,11 +154,24 @@ static void say(const char *fmt, ...)
 static void rect(int x, int y, int w, int h, uint32_t c)
 {
 	int x1 = x + w > W ? W : x + w, y1 = y + h > H ? H : y + h;
+	uint32_t *first;
 
-	x = x < 0 ? 0 : x;
-	for (y = y < 0 ? 0 : y; y < y1; y++)
-		for (int i = x; i < x1; i++)
-			back[(size_t)y * W + i] = c;
+	x = x < 0 ? 0 : x, y = y < 0 ? 0 : y;
+	if (x >= x1 || y >= y1)
+		return;
+	first = back + (size_t)y * W + x;
+	for (int i = 0; i < x1 - x; i++)
+		first[i] = c;
+	/* The rows below are the first one: a copy each, which the guest's CPU does in larger steps than a loop here. */
+	for (int j = y + 1; j < y1; j++) {
+		uint32_t *row = back + (size_t)j * W + x;
+
+		if (x1 - x >= 16)
+			memcpy(row, first, (size_t)(x1 - x) * 4);
+		else
+			for (int i = 0; i < x1 - x; i++)
+				row[i] = c;
+	}
 }
 
 static void box(int x, int y, int w, int h, uint32_t c)
@@ -156,8 +182,24 @@ static void box(int x, int y, int w, int h, uint32_t c)
 /* Text at the window's scale, cut off at @max characters; returns the x after it. \177 is a space that flow() does not break at. */
 static int text_n(int x, int y, const char *s, uint32_t c, int max)
 {
+	/* Rows inside the window: a character that is inside too is drawn without asking for each dot. */
+	int inside = y >= 0 && y + 7 * S <= H;
+
 	for (; *s && max-- > 0; s++, x += CW) {
 		const uint8_t *g = font[*s >= 32 && *s < 127 ? *s - 32 : *s == 127 ? 0 : '?' - 32];
+
+		if (inside && x >= 0 && x + 5 * S <= W) {
+			for (int row = 0; row < 7; row++) {
+				uint32_t *line = back + (size_t)(y + row * S) * W + x;
+
+				for (int col = 0, bits = g[row]; bits; col++, bits = (bits << 1) & 31)
+					if (bits & 16)
+						for (int dy = 0; dy < S; dy++)
+							for (int dx = 0; dx < S; dx++)
+								line[(size_t)dy * W + col * S + dx] = c;
+			}
+			continue;
+		}
 		for (int row = 0; row < 7; row++)
 			for (int col = 0; col < 5; col++)
 				if (g[row] & (16 >> col))
@@ -250,59 +292,134 @@ static int flow(const struct piece *p, int n, int y, int paint)
 	return lines;
 }
 
-/* An RGBA picture into a box, whole, at the largest size that fits (nearest pixels). */
-static void picture(int x, int y, int w, int h, const uint8_t *rgba, int pw, int ph)
+/*
+ * A picture on the page. Its pixels are the display's (blue, green, red
+ * and a byte the display ignores) and are not drawn into the window's
+ * picture: put() copies them to the display from where they are, a row at
+ * a time where the picture is shown at its size. So a blur goes from the
+ * device's memory to the display in one copy.
+ */
+static struct shown {
+	int x, y, w, h;		/* its place in the window */
+	const uint8_t *px;	/* @pw by @ph pixels */
+	int pw, ph, zoom;	/* a pixel is @zoom by @zoom; 0: the picture is shrunk to fit */
+	int *col;		/* shrunk: the pixel of each column shown */
+} shown[2];
+static int nshown;
+
+/*
+ * A picture in a box of the page: at the largest whole multiple of its
+ * size that fits, or shrunk to fit (nearest pixels). The page's pictures
+ * are given from left to right.
+ */
+static void picture(int x, int y, int w, int h, const uint8_t *px, int pw, int ph)
 {
-	int dw = w, dh = (int)((int64_t)w * ph / pw);
+	struct shown *p = &shown[nshown];
+	int zoom = w / pw < h / ph ? w / pw : h / ph, dw = pw * zoom, dh = ph * zoom;
 
-	static int *col, cols;	/* where each shown column is in a row of the picture */
-
-	if (dh > h)
-		dh = h, dw = (int)((int64_t)h * pw / ph);
-	x += (w - dw) / 2, y += (h - dh) / 2;
-	if (dw > cols) {
-		free(col);
-		col = malloc(dw * sizeof(*col));
-		cols = col ? dw : 0;
-	}
-	if (!col)
+	if (nshown == sizeof(shown) / sizeof(shown[0]))
 		return;
-	for (int i = 0; i < dw; i++)
-		col[i] = (int)((int64_t)i * pw / dw) * 4;
-	for (int j = 0; j < dh; j++) {
-		const uint8_t *row = rgba + (size_t)((int64_t)j * ph / dh) * pw * 4;
-		uint32_t *out = back + (size_t)(y + j) * W + x;
-		for (int i = 0; i < dw; i++) {
-			const uint8_t *p = row + col[i];
-			out[i] = (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
-		}
+	if (!zoom) {
+		int *col;
+
+		dw = w, dh = (int)((int64_t)w * ph / pw);
+		if (dh > h)
+			dh = h, dw = (int)((int64_t)h * pw / ph);
+		if (dw < 1 || dh < 1 || !(col = realloc(p->col, dw * sizeof(*col))))
+			return;
+		p->col = col;
+		for (int i = 0; i < dw; i++)
+			col[i] = (int)((int64_t)i * pw / dw) * 4;
 	}
-	box(x - S, y - S, dw + 2 * S, dh + 2 * S, EDGE);
+	p->x = x + (w - dw) / 2, p->y = y + (h - dh) / 2, p->w = dw, p->h = dh;
+	p->px = px, p->pw = pw, p->ph = ph, p->zoom = zoom;
+	nshown++;
+	box(p->x - S, p->y - S, dw + 2 * S, dh + 2 * S, EDGE);
 }
 
-/* Show rows [y0, y1) of the window, with the pointer on top; the rows the pointer left too. */
-static void show(int y0, int y1)
+/* Columns [a, b) of the display's row @y, which are the picture's. */
+static void picture_row(const struct shown *p, int y, int a, int b)
+{
+	uint32_t *out = fb + (size_t)y * stride;
+	int j = y - p->y;
+
+	if (p->zoom == 1) {
+		memcpy(out + a, p->px + ((size_t)j * p->pw + (a - p->x)) * 4, (size_t)(b - a) * 4);
+	} else if (p->zoom) {
+		const uint8_t *row = p->px + (size_t)(j / p->zoom) * p->pw * 4;
+
+		for (int i = a; i < b; i++)
+			memcpy(out + i, row + (size_t)((i - p->x) / p->zoom) * 4, 4);
+	} else {
+		const uint8_t *row = p->px + (size_t)((int64_t)j * p->ph / p->h) * p->pw * 4;
+
+		for (int i = a; i < b; i++)
+			memcpy(out + i, row + p->col[i - p->x], 4);
+	}
+}
+
+/* Columns [x0, x1) of rows [y0, y1) to the display: the window's picture, and the page's pictures from where they are. */
+static void put(int x0, int y0, int x1, int y1)
+{
+	x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0, x1 = x1 > W ? W : x1, y1 = y1 > H ? H : y1;
+	for (int y = y0; y < y1; y++) {
+		uint32_t *out = fb + (size_t)y * stride;
+		const uint32_t *from = back + (size_t)y * W;
+		int x = x0;
+
+		for (int i = 0; i < nshown; i++) {
+			const struct shown *p = &shown[i];
+			int a = p->x > x ? p->x : x, b = p->x + p->w < x1 ? p->x + p->w : x1;
+
+			if (y < p->y || y >= p->y + p->h || a >= b)
+				continue;
+			if (a > x)
+				memcpy(out + x, from + x, (size_t)(a - x) * 4);
+			if (p->zoom > 1 && y > y0 && (y - p->y) % p->zoom)
+				memcpy(out + a, out - stride + a, (size_t)(b - a) * 4);	/* the row above is the same */
+			else
+				picture_row(p, y, a, b);
+			x = b;
+		}
+		if (x < x1)
+			memcpy(out + x, from + x, (size_t)(x1 - x) * 4);
+	}
+}
+
+static int ptr_x = -1, ptr_y;	/* where the pointer is on the display (-1: nowhere) */
+
+static void pointer(void)
 {
 	static const char *const arrow[] = { "#.......", "##......", "#o#.....", "#oo#....", "#ooo#...", "#oooo#..", "#ooooo#.", "#oooooo#", "#ooo####", "#o#o#...", "##.#o#..", "...#o#..", "....#..." };
-	static int shown = -1;	/* the row the pointer is drawn at */
 
-	if (mfd >= 0 && shown != py) {
-		if (shown >= 0)
-			y0 = shown < y0 ? shown : y0, y1 = shown + 13 * S > y1 ? shown + 13 * S : y1;
-		y0 = py < y0 ? py : y0, y1 = py + 13 * S > y1 ? py + 13 * S : y1;
-	}
-	y0 = y0 < 0 ? 0 : y0, y1 = y1 > H ? H : y1;
-	for (int y = y0; y < y1; y++)
-		memcpy(fb + (size_t)y * stride, back + (size_t)y * W, (size_t)W * 4);
-	if (mfd < 0 || py >= y1 || py + 13 * S <= y0)
-		return;
-	shown = py;
 	for (int j = 0; j < 13 * S; j++)
 		for (int i = 0; i < 8 * S; i++) {
 			char c = arrow[j / S][i / S];
-			if (c != '.' && px + i < W && py + j < H)
-				fb[(size_t)(py + j) * stride + px + i] = c == '#' ? 0x000000 : 0xffffff;
+			if (c != '.' && ptr_x + i < W && ptr_y + j < H)
+				fb[(size_t)(ptr_y + j) * stride + ptr_x + i] = c == '#' ? 0x000000 : 0xffffff;
 		}
+}
+
+/* Show a part of the window, with the pointer on top where it is in that part. */
+static void show(int x0, int y0, int x1, int y1)
+{
+	put(x0, y0, x1, y1);
+	if (ptr_x >= 0 && x0 < ptr_x + 8 * S && x1 > ptr_x && y0 < ptr_y + 13 * S && y1 > ptr_y)
+		pointer();
+}
+
+/* The pointer where it is now; where it was, what was under it. */
+static void show_pointer(void)
+{
+	int x = ptr_x, y = ptr_y;
+
+	if (mfd < 0 || (x == px && y == py))
+		return;
+	ptr_x = -1;
+	if (x >= 0)
+		put(x, y, x + 8 * S, y + 13 * S);
+	ptr_x = px, ptr_y = py;
+	pointer();
 }
 
 /* ---- the display and the input devices, as glimmer has them ---- */
@@ -444,7 +561,8 @@ static int page;
 static kwnn *nn;
 static char why[512];	/* why there is no accelerator */
 
-#define GRAPHS 6
+#define GRAPHS 12
+#define IDLE_MS 150	/* without input for so long, the window is taken to be left alone for a moment */
 
 /* The kind of device the context is asked for: an index into kwnn_kinds (the tool's -d sets it, D steps it). */
 int kwnn_gui_kind;
@@ -458,20 +576,34 @@ static struct {
 	float *g, *fin, *fout, *tmp;
 	struct blur bl;
 	struct blur_tuning tuning;	/* the fastest way to build the graph here, found once (kwnn-tool.h) */
-	/* The graphs built so far by their kernel's taps, the last used kept: a sigma seen before needs no build. */
+	/*
+	 * The graphs built so far by their kernel's taps, the ones nearest the current kernel kept: a sigma
+	 * seen before needs no build, and neither do its neighbours, which are built ahead (blur_ahead()).
+	 */
 	struct {
 		int k;
-		unsigned used;
 		struct blur bl;
 		double build_ms, best;
+		unsigned holds;	/* the picture its graphs' inputs hold (B.pic when they were last given it; 0: none) */
 	} graphs[GRAPHS];
-	unsigned ngraphs, clock;
+	unsigned ngraphs;
+	/*
+	 * The picture's number: another whenever its pixels change. A graph
+	 * keeps what its inputs were given, so a blur of the same picture on
+	 * graphs that hold it sends no picture: a megabyte less to the
+	 * browser for a step of the slider.
+	 */
+	unsigned pic;
+	int ahead;		/* a job that runs a graph built ahead for the first time; its result is not shown */
+	uint8_t *ahead_out;
 	/* Blurs sent and not done, the oldest first: two while the picture drifts, so that the accelerator never waits for the window. */
 	int jobs[2], njobs;
 	double sent[2];
 	int built, want, drift, frames;
 	int devmem;	/* src and dst are the device's memory (kwnn_alloc()) */
 	double ms, best, build_ms, fps, fps_t0;
+	double asked;	/* when the current sigma was asked for, until its first blur is shown */
+	int tell;	/* a blur alone is done: its line for the log, once it is shown */
 	int fps_n;
 	int cpu, cpu_row, worst;	/* the C blur: 0 not asked, 1 and 2 its passes, 3 done */
 	double cpu_ms;
@@ -526,71 +658,208 @@ static void blur_flush(void)
 {
 	while (nn && B.njobs)
 		kwnn_wait(nn, B.jobs[--B.njobs], -1);
+	if (nn && B.ahead)
+		kwnn_wait(nn, B.ahead, -1);
+	B.ahead = 0;
 	while (nn && kwnn_done(nn) > 0)
 		;
+}
+
+/* Room for one more kept graph: the one whose kernel is farthest from the current one goes. */
+static void blur_room(void)
+{
+	unsigned far = 0;
+
+	if (B.ngraphs < GRAPHS)
+		return;
+	for (unsigned i = 1; i < B.ngraphs; i++)
+		if (abs(B.graphs[i].k - B.k) > abs(B.graphs[far].k - B.k))
+			far = i;
+	blur_free(&B.graphs[far].bl);
+	B.graphs[far] = B.graphs[--B.ngraphs];
+}
+
+/* Where the graphs of a kernel are kept, -1: nowhere. */
+static int blur_find(int k)
+{
+	for (unsigned i = 0; i < B.ngraphs; i++)
+		if (B.graphs[i].k == k)
+			return (int)i;
+	return -1;
+}
+
+/* The same for another kernel than the current one's; graphs in another count of bands than was found fastest since go. */
+static int blur_kept(int k)
+{
+	int at = blur_find(k);
+
+	if (at >= 0 && B.graphs[at].bl.bands != blur_bands_for(&B.tuning, B.w, B.h, k)) {
+		blur_free(&B.graphs[at].bl);
+		B.graphs[at] = B.graphs[--B.ngraphs];
+		at = -1;
+	}
+	return at;
+}
+
+/*
+ * A blur of the picture as a job not waited for, on the kept graphs at
+ * @at, into @dst. The picture goes with it unless those graphs hold it.
+ * The job, or what kwnn_compute_all_async() refused it with.
+ */
+static int blur_job(int at, uint8_t *dst)
+{
+	const struct blur *bl = &B.graphs[at].bl;
+	struct kwnn_run runs[BLUR_BANDS];
+	struct kwnn_io ios[2 * BLUR_BANDS];
+	unsigned n = blur_runs(bl, B.src, dst, B.w, B.h, B.fin, B.fout, runs, ios);
+	int job;
+
+	if (B.graphs[at].holds == B.pic) {
+		for (unsigned i = 0; i < n; i++)
+			runs[i].nin = 0;
+	} else if (!bl->bytes_in) {
+		for (size_t i = 0; i < (size_t)B.w * B.h * 4; i++)
+			B.fin[i] = B.src[i];
+	}
+	job = kwnn_compute_all_async(runs, n);
+	B.graphs[at].holds = job > 0 ? B.pic : 0;
+	return job;
+}
+
+/*
+ * A step of the search for the bands that are fastest for a kind of kernel
+ * on this picture (kwnn-tool.h, blur_bands_step()), on the kept graphs at
+ * @at, whose kernel is @g: a faster count takes their place.
+ */
+static void bands_step(int at, const float *g)
+{
+	struct blur *bl = &B.graphs[at].bl;
+	int k = B.graphs[at].k, was = bl->bands, more = blur_bands_step(nn, bl, &B.tuning, B.w, B.h, g, k);
+
+	if (bl->bands != was)
+		B.graphs[at].build_ms = B.tuning.bands_built[k > BLUR_CHUNK], B.graphs[at].best = 0;
+	B.graphs[at].holds = 0;	/* (the timed runs gave the graphs other data) */
+	if (!more)
+		say("bands %d taps=%d ms=%.1f", bl->bands, k, B.tuning.bands_took[k > BLUR_CHUNK]);
+	if (k != B.k)
+		return;
+	/* The current blur is these graphs. */
+	if (bl->bands != was)
+		B.build_ms = B.graphs[at].build_ms, B.best = 0;
+	B.bl = *bl;
+	/* Once more, for the time it takes now. */
+	if (!more && bl->bands > 1)
+		B.want = 1;
+}
+
+/*
+ * What the window does while it has nothing else to do, a step a turn:
+ *
+ * - it finds how many bands are fastest for the current kind of kernel on
+ *   this picture: the blur is built in one at first, so that the first
+ *   picture is there soon, and each step tries the next count;
+ * - then it builds ahead: the graphs of the sigmas next to the current
+ *   one, and their first run, which is the slowest (into memory that is
+ *   not shown), and the bands for their kind of kernel where that is
+ *   another. A step of the slider then finds its graphs ready. Only where
+ *   a blur is quick, so that building is what a step would wait for.
+ *
+ * Returns whether it did something (there may be more).
+ */
+static int blur_ahead(void)
+{
+	static const double steps[] = { 0.5, -0.5, 1, -1, 1.5, -1.5 };
+	size_t n = (size_t)B.w * B.h * 4;
+	int at;
+
+	if (!nn || !B.built || B.njobs || B.ahead || B.want || B.drift || B.cpu == 1 || B.cpu == 2 || !(B.ms > 0))
+		return 0;
+	if (!blur_bands_settled(&B.tuning, B.w, B.h, B.k) && (at = blur_find(B.k)) >= 0) {
+		bands_step(at, B.g);
+		return 1;
+	}
+	if (!(B.ms < 50))
+		return 0;
+	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		double sigma = B.sigma + steps[i], t0 = now_ms();
+		struct blur bl;
+		float *g;
+		int k;
+
+		if (sigma < 0.5 || sigma > 12)
+			continue;
+		g = gaussian(sigma, &k);
+		if (k / 2 >= B.w - 1 || k / 2 >= B.h - 1 || ((at = blur_kept(k)) >= 0 && blur_bands_settled(&B.tuning, B.w, B.h, k))) {
+			free(g);
+			continue;
+		}
+		if (at >= 0) {
+			bands_step(at, g);
+			free(g);
+			return 1;
+		}
+		blur_room();
+		if (blur_graph(nn, &bl, B.w, B.h, g, k, &B.tuning, NULL, 0)) {
+			free(g);
+			return 0;
+		}
+		free(g);
+		at = B.ngraphs++;
+		B.graphs[at].k = k, B.graphs[at].bl = bl;
+		B.graphs[at].build_ms = now_ms() - t0, B.graphs[at].best = 0, B.graphs[at].holds = 0;
+		if (bl.bytes_out && (B.ahead_out || (B.ahead_out = kwnn_alloc(nn, n)))) {
+			int job = blur_job(at, B.ahead_out);
+
+			B.ahead = job > 0 ? job : 0;
+		}
+		say("ahead sigma=%.1f taps=%d bands=%d", sigma, k, bl.bands);
+		return 1;
+	}
+	return 0;
 }
 
 /* The graph for the current sigma, if it is another kernel than the built one: one built before, or a new one. */
 static void blur_build(void)
 {
-	int k;
+	int k, at;
 	float *g = gaussian(B.sigma, &k);
 	double t0 = now_ms();
-	unsigned old = 0;
 
 	free(B.g);
 	B.g = g;
 	if (!nn || (B.built && k == B.k))
 		return;
 	blur_flush();
-	for (unsigned i = 0; i < B.ngraphs; i++) {
+	for (unsigned i = 0; i < B.ngraphs; i++)
 		if (B.built && B.graphs[i].k == B.k)
 			B.graphs[i].best = B.best;
-		if (B.graphs[i].used < B.graphs[old].used)
-			old = i;
-	}
 	B.built = 0;
 	B.k = k;
 	B.note[0] = 0;
-	for (unsigned i = 0; i < B.ngraphs; i++) {
-		if (B.graphs[i].k != k)
-			continue;
-		B.graphs[i].used = ++B.clock;
-		B.bl = B.graphs[i].bl, B.build_ms = B.graphs[i].build_ms, B.best = B.graphs[i].best;
+	if ((at = blur_kept(k)) >= 0) {
+		B.bl = B.graphs[at].bl, B.build_ms = B.graphs[at].build_ms, B.best = B.graphs[at].best;
 		B.built = 1;
 		return;
 	}
-	if (B.ngraphs == GRAPHS) {
-		kwnn_graph_free(B.graphs[old].bl.graph);
-		B.graphs[old] = B.graphs[--B.ngraphs];
-	}
-	if (blur_graph(nn, &B.bl, B.w, B.h, g, k, &B.tuning, NULL)) {
+	blur_room();
+	if (blur_graph(nn, &B.bl, B.w, B.h, g, k, &B.tuning, NULL, 0)) {
 		snprintf(B.note, sizeof(B.note), "%s", kwnn_error(nn));
 		return;
 	}
 	B.built = 1;
 	B.build_ms = now_ms() - t0;
 	B.best = 0;
-	B.graphs[B.ngraphs].k = k, B.graphs[B.ngraphs].used = ++B.clock;
-	B.graphs[B.ngraphs].bl = B.bl, B.graphs[B.ngraphs].build_ms = B.build_ms, B.graphs[B.ngraphs++].best = 0;
+	B.graphs[B.ngraphs].k = k, B.graphs[B.ngraphs].bl = B.bl, B.graphs[B.ngraphs].holds = 0;
+	B.graphs[B.ngraphs].build_ms = B.build_ms, B.graphs[B.ngraphs++].best = 0;
 }
 
 /* Send the blur as a job that is not waited for; its event ends it (blur_done()). */
 static void blur_send(void)
 {
-	size_t n = (size_t)B.w * B.h * 4;
-	struct kwnn_io in = { "image", B.src, n }, out = { "blurred", B.dst, n };
-	int job;
+	int at = blur_find(B.k), job;
 
-	if (!B.bl.bytes_in) {
-		for (size_t i = 0; i < n; i++)
-			B.fin[i] = B.src[i];
-		in.data = B.fin, in.size = n * sizeof(float);
-	}
-	if (!B.bl.bytes_out)
-		out.data = B.fout, out.size = n * sizeof(float);
 	B.sent[B.njobs] = now_ms();
-	job = kwnn_compute_async(B.bl.graph, &in, 1, &out, 1);
+	job = at < 0 ? -ENOENT : blur_job(at, B.dst);
 	if (job <= 0) {
 		snprintf(B.note, sizeof(B.note), "%s", kwnn_error(nn));
 		B.drift = B.want = 0;
@@ -620,7 +889,7 @@ static void blur_done(void)
 			/* One blur, from the call to its event. */
 			B.ms = now - B.sent[0];
 			B.best = B.best && B.best < B.ms ? B.best : B.ms;
-			say("blur sigma=%.1f taps=%d ms=%.1f graph=%s", B.sigma, B.k, B.ms, blur_plan_name(&B.bl.plan));
+			B.tell = 1;
 			dirty |= D_STATUS;
 		} else if (++B.fps_n >= 20 || now - B.fps_t0 > 1000) {
 			/* Blurs in a row, two in flight: what each took is the time between them. */
@@ -631,7 +900,7 @@ static void blur_done(void)
 			say("blur sigma=%.1f taps=%d ms=%.1f fps=%.1f", B.sigma, B.k, B.ms, B.fps);
 			dirty |= D_STATUS;
 		}
-		dirty |= D_PICTURES;
+		dirty |= D_RESULT;
 	}
 	B.jobs[0] = B.jobs[1], B.sent[0] = B.sent[1];
 	B.njobs--;
@@ -646,10 +915,9 @@ static void cpu_step(void)
 	blur_cpu_rows(B.src, B.tmp, B.ref, B.w, B.h, B.g, 2 * (int)ceil(3 * B.sigma) + 1, B.cpu - 1, B.cpu_row, y1);
 	B.cpu_ms += now_ms() - t0;
 	B.cpu_row = y1;
-	if (y1 < B.h) {
-		dirty = 1;
+	dirty |= D_STATUS;
+	if (y1 < B.h)
 		return;
-	}
 	B.cpu_row = 0;
 	if (++B.cpu == 3) {
 		B.worst = -1;
@@ -664,8 +932,8 @@ static void cpu_step(void)
 			}
 		}
 		say("cpu ms=%.1f worst=%d", B.cpu_ms, B.worst);
+		dirty |= D_RESULT;
 	}
-	dirty = 1;
 }
 
 static void cpu_start(void)
@@ -677,16 +945,20 @@ static void cpu_start(void)
 
 static void set_sigma(double s)
 {
+	int was = B.built;
+
 	s = s < 0.5 ? 0.5 : s > 12 ? 12 : s;
 	if (s == B.sigma)
 		return;
 	B.sigma = s;
 	B.cpu = 0;
+	B.asked = now_ms();
 	blur_build();
 	B.want = 1;
+	/* The slider and the words; all of it where the blur changes hands (a graph the browser refused, or the first one). */
+	dirty |= was == B.built ? D_SLIDER | D_STATUS : D_ALL;
 	if (!nn || !B.built)
 		cpu_start();
-	dirty = 1;
 }
 
 /*
@@ -702,11 +974,14 @@ static int blur_says(struct piece *out, int longest)
 
 	p = piece(p, DIM, 1, -1, "%dx%d, %d taps   ", B.w ? B.w : 640, B.h ? B.h : 400, 2 * (int)ceil(3 * (longest ? 12 : B.sigma)) + 1);
 	if (accel) {
-		const char *on = longest ? "cpu, gpu" : kwnn_graph_devices(B.bl.graph);
+		const char *on = longest ? "cpu, gpu" : kwnn_graph_devices(B.bl.graphs[0]);
+		char cut[24] = "";
 
+		if (longest || B.bl.bands > 1)
+			snprintf(cut, sizeof(cut), " in %d bands", longest ? BLUR_BANDS : B.bl.bands);
 		p = piece(p, GOOD, 0, -1, "accelerator %.1f\177ms", longest ? 999.9 : B.ms);
-		p = piece(p, DIM, 0, -1, " (best %.1f, %s graph built in %.0f ms, on %s)", longest ? 999.9 : B.best,
-			  longest ? "folded+split" : blur_plan_name(&B.bl.plan), longest ? 9999. : B.build_ms, *on ? on : "?");
+		p = piece(p, DIM, 0, -1, " (best %.1f, %s graph%s built in %.0f ms, on %s)", longest ? 999.9 : B.best,
+			  longest ? "folded+split" : blur_plan_name(&B.bl.plan), cut, longest ? 9999. : B.build_ms, *on ? on : "?");
 		if (longest || B.drift)
 			p = piece(p, ACCENT, 0, -1, "   %.1f\177fps", longest ? 999.9 : B.fps);
 	} else {
@@ -739,44 +1014,53 @@ static void slider_box(int *x, int *y, int *w, int *h)
 	*x = 12 * S + 9 * CW, *y = H - (blur_lines + 2) * LH - 2 * S, *w = W - 24 * S - 16 * CW, *h = LH;
 }
 
-/* The blur page's two pictures; they take rows [*y0, *y1). */
-static void blur_pictures(int top, int *y0, int *y1)
+/* The box each of the blur page's two pictures has. */
+static void picture_box(int *w, int *h)
 {
-	int half = (W - 36 * S) / 2, ph = H - top - (blur_lines + 4) * LH - 12 * S;
-
-	picture(12 * S, top + LH, half, ph - LH, B.src, B.w, B.h);
-	picture(24 * S + half, top + LH, half, ph - LH, B.dst, B.w, B.h);
-	*y0 = top + LH - S < *y0 ? top + LH - S : *y0;
-	*y1 = top + ph + S > *y1 ? top + ph + S : *y1;
+	*w = (W - 36 * S) / 2, *h = H - (blur_lines + 8) * LH - 20 * S;
 }
 
-/* What the blur page says under its slider, on a cleared ground; rows [*y0, *y1). */
-static void blur_status(int *y0, int *y1)
+/* The slider and sigma's number after it, on a cleared ground. */
+static void blur_slider(int now)
+{
+	int sx, sy, sw, sh, x;
+
+	slider_box(&sx, &sy, &sw, &sh);
+	rect(sx - 3 * S, sy, sw + 3 * S + 5 * CW, sh, BG);
+	rect(sx, sy + sh / 2 - S, sw, 2 * S, EDGE);
+	x = sx + (int)((B.sigma - 0.5) / 11.5 * sw);
+	rect(sx, sy + sh / 2 - S, x - sx, 2 * S, ACCENT);
+	rect(x - 3 * S, sy, 6 * S, sh, ACCENT);
+	textf(sx + sw + CW, sy + S, TEXT, "%4.1f", B.sigma);
+	if (now)
+		show(sx - 3 * S, sy, sx + sw + 5 * CW, sy + sh);
+}
+
+/* What the blur page says under its slider, on a cleared ground. */
+static void blur_status(int now)
 {
 	struct piece says[8];
 	int y = H - (blur_lines + 1) * LH + 4 * S;
 
 	rect(0, y - S, W, H - y + S, BG);
 	flow(says, blur_says(says, 0), y, 1);
-	*y0 = y - S < *y0 ? y - S : *y0;
-	*y1 = H;
+	if (now)
+		show(0, y - S, W, H);
 }
 
 static void draw_blur(int top)
 {
-	int sx, sy, sw, sh, half = (W - 36 * S) / 2, x, y0 = H, y1 = 0;
+	int sx, sy, sw, sh, w, h;
 
+	picture_box(&w, &h);
 	text(12 * S, top, "the picture", DIM);
-	text_n(24 * S + half, top, nn && B.built ? "its blur, by the accelerator" : "its blur, in C on the guest's CPU", DIM, half / CW);
-	blur_pictures(top, &y0, &y1);
+	text_n(24 * S + w, top, nn && B.built ? "its blur, by the accelerator" : "its blur, in C on the guest's CPU", DIM, w / CW);
+	picture(12 * S, top + LH, w, h, B.src, B.w, B.h);
+	picture(24 * S + w, top + LH, w, h, B.dst, B.w, B.h);
 	slider_box(&sx, &sy, &sw, &sh);
 	text(12 * S, sy + S, "sigma", TEXT);
-	rect(sx, sy + sh / 2 - S, sw, 2 * S, EDGE);
-	x = sx + (int)((B.sigma - 0.5) / 11.5 * sw);
-	rect(sx, sy + sh / 2 - S, x - sx, 2 * S, ACCENT);
-	rect(x - 3 * S, sy, 6 * S, sh, ACCENT);
-	textf(sx + sw + CW, sy + S, TEXT, "%4.1f", B.sigma);
-	blur_status(&y0, &y1);
+	blur_slider(0);
+	blur_status(0);
 }
 
 static void draw_tests(int top)
@@ -836,17 +1120,24 @@ static void draw_info(int top)
 /* Draw what is stale and show it: the whole window, or while only blurs arrive the pictures and what is said of them. */
 static void draw(void)
 {
-	int x = 12 * S, top = 3 * LH + 8 * S, y0 = H, y1 = 0;
+	int x = 12 * S, top = 3 * LH + 8 * S;
 
 	if (!(dirty & D_ALL)) {
-		if (page == BLUR && (dirty & D_PICTURES))
-			blur_pictures(top, &y0, &y1);
-		if (page == BLUR && (dirty & D_STATUS))
-			blur_status(&y0, &y1);
-		show(y0, y1);
+		if (page == BLUR) {
+			/* The pictures first: they are what was waited for. */
+			if (dirty & (D_PICTURES | D_RESULT))
+				for (int i = dirty & D_PICTURES ? 0 : 1; i < nshown; i++)
+					show(shown[i].x, shown[i].y, shown[i].x + shown[i].w, shown[i].y + shown[i].h);
+			if (dirty & D_SLIDER)
+				blur_slider(1);
+			if (dirty & D_STATUS)
+				blur_status(1);
+		}
+		show_pointer();
 		dirty = 0;
 		return;
 	}
+	nshown = 0;
 	rect(0, 0, W, H, BG);
 	rect(0, 0, W, LH + 8 * S, PANEL);
 	x = text(x, 5 * S, "kwnn", ACCENT);
@@ -866,7 +1157,8 @@ static void draw(void)
 		draw_tests(top);
 	else
 		draw_info(top);
-	show(0, H);
+	show(0, 0, W, H);
+	show_pointer();
 	dirty = 0;
 }
 
@@ -923,6 +1215,11 @@ static void set_device(int kind)
 		kwnn_free(nn, B.src), kwnn_free(nn, B.dst);
 	else
 		free(B.src), free(B.dst);
+	kwnn_free(nn, B.ahead_out);
+	B.ahead_out = NULL;
+	while (B.ngraphs)
+		blur_free(&B.graphs[--B.ngraphs].bl);
+	blur_tuning_reset(nn, &B.tuning);
 	kwnn_close(nn);
 	nn = next;
 	kwnn_gui_kind = kind;
@@ -936,9 +1233,7 @@ static void set_device(int kind)
 		free(pic), free(out);
 	}
 	B.src = src, B.dst = dst;
-	free(B.tuning.caps);
-	memset(&B.tuning, 0, sizeof(B.tuning));
-	B.ngraphs = 0, B.built = 0, B.cpu = 0, B.drift = 0;
+	B.built = 0, B.cpu = 0, B.drift = 0;
 	B.note[0] = 0;
 	blur_build();
 	B.want = 1;
@@ -952,6 +1247,7 @@ static void drift(void)
 {
 	int step = 4 * 4;
 
+	B.pic++;
 	for (int y = 0; y < B.h; y++) {
 		uint8_t *row = B.src + (size_t)y * B.w * 4, keep[16];
 		memcpy(keep, row, step);
@@ -993,13 +1289,9 @@ int main(int argc, char **argv)
 	}
 	if (!pic) {
 		if (w < 32 || h < 32 || (long long)w * h > 4 << 20) {
-			/* What the blur page shows of it, at most 640x400. */
-			w = (W - 36 * S) / 2, h = H - (blur_lines + 9) * LH;
-			if (w > 640)
-				h = h * 640 / w, w = 640;
-			if (h > 400)
-				w = w * 400 / h, h = 400;
-			w &= ~3, h &= ~3;
+			/* What the blur page has room for, at most 640x400: it is then shown at its size. */
+			picture_box(&w, &h);
+			w = (w > 640 ? 640 : w < 32 ? 32 : w) & ~3, h = (h > 400 ? 400 : h < 32 ? 32 : h) & ~3;
 		}
 		pic = test_picture(w, h);
 	}
@@ -1024,8 +1316,11 @@ int main(int argc, char **argv)
 		fprintf(stderr, "kwnn: out of memory\n");
 		return 1;
 	}
-	memcpy(B.src, pic, n);
-	memcpy(B.dst, pic, n);
+	/* The window keeps its pictures as the display's pixels, blue first: the blur is the same in any order of the channels. */
+	for (size_t i = 0; i < n; i += 4)
+		B.src[i] = pic[i + 2], B.src[i + 1] = pic[i + 1], B.src[i + 2] = pic[i], B.src[i + 3] = pic[i + 3];
+	memcpy(B.dst, B.src, n);
+	B.pic = 1;
 	free(pic);
 	say("ready %dx%d picture %dx%d scale %d %s", W, H, w, h, S, nn ? kwnn_description(nn) : why);
 	{
@@ -1036,6 +1331,9 @@ int main(int argc, char **argv)
 	}
 	set_sigma(4);
 
+	int more = 0;	/* ms until the window may have something to do by itself (blur_ahead()); -1: nothing */
+	double typed = now_ms();	/* the last input */
+
 	while (!quit) {
 		struct pollfd fds[3] = { { .fd = kfd, .events = POLLIN }, { .fd = mfd, .events = POLLIN }, { .fd = nn ? kwnn_fd(nn) : -1, .events = POLLIN } };
 		unsigned short keys[16];
@@ -1043,10 +1341,22 @@ int main(int argc, char **argv)
 
 		if (dirty)
 			draw();
-		poll(fds, 3, busy ? 0 : 250);
+		if (B.tell) {
+			char step[32] = "";
+
+			/* (step: from the input that asked for this sigma to its blur on the display) */
+			if (B.asked)
+				snprintf(step, sizeof(step), " step=%.1f", now_ms() - B.asked);
+			B.asked = 0, B.tell = 0;
+			say("blur sigma=%.1f taps=%d ms=%.1f%s graph=%s", B.sigma, B.k, B.ms, step, blur_plan_name(&B.bl.plan));
+		}
+		poll(fds, 3, busy ? 0 : more >= 0 && more < 250 ? more : 250);
+		more = -1;
 		nk = read_input(keys, 16);
 		if (nk & 0x10000)
 			dirty |= D_POINTER;
+		if (nk & 0x1ffff)
+			typed = now_ms();
 		for (int i = 0; i < (nk & 0xffff); i++) {
 			switch (keys[i]) {
 			case KEY_ESC: case KEY_Q: quit = 1; break;
@@ -1076,9 +1386,12 @@ int main(int argc, char **argv)
 				set_sigma(round((0.5 + (double)(px - sx) / sw * 11.5) * 2) / 2);
 		}
 		/* (an event may be of a blur that blur_flush() ended) */
-		while (nn && (fds[2].revents & POLLIN) && (job = kwnn_done(nn)) > 0)
+		while (nn && (fds[2].revents & POLLIN) && (job = kwnn_done(nn)) > 0) {
 			if (B.njobs && job == B.jobs[0])
 				blur_done();
+			else if (job == B.ahead)
+				kwnn_wait(nn, job, -1), B.ahead = 0;
+		}
 		while (page == BLUR && nn && B.built && B.njobs < (B.drift ? 2 : 1) && (B.want || B.drift)) {
 			if (B.drift)
 				drift(), dirty |= D_PICTURES;
@@ -1086,6 +1399,12 @@ int main(int argc, char **argv)
 		}
 		if (B.cpu == 1 || B.cpu == 2)
 			cpu_step();
+		/* Nothing to do and nothing typed for a moment: what the window does by itself, a step a turn. */
+		if (page == BLUR && !dirty && !pdown) {
+			double since = now_ms() - typed;
+
+			more = since < IDLE_MS ? (int)(IDLE_MS - since) + 1 : blur_ahead() ? 0 : -1;
+		}
 	}
 	say("quit after %d blurs", B.frames);
 	blur_flush();

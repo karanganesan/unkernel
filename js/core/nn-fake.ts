@@ -16,8 +16,10 @@
 // shapes follow the W3C draft of 2026-11-20.
 //
 // Test hooks: `refuse` (createContext() rejects with it), `delayMs` (every
-// promise settles that much later), contexts (those made), and a context's
-// lose(message) (its `lost` resolves; later calls throw InvalidStateError).
+// promise settles that much later), `readMsPerMegabyte` (a read takes time
+// by its size, reads beside each other), contexts (those made), and a
+// context's lose(message) (its `lost` resolves; later calls throw
+// InvalidStateError).
 
 import type { MlBuilderLike, MlContextLike, MlGraphLike, MlLike, MlOperandLike, MlTensorLike } from "./nn.ts";
 
@@ -152,6 +154,14 @@ export interface FakeMlOptions {
 	/** Every promise settles this much later (ms). Default 0: the next microtask. */
 	delayMs?: number;
 	/**
+	 * A tensor's read settles this much later for each megabyte it holds
+	 * (ms), every read by itself: a host that takes time for a graph by its
+	 * size and computes graphs beside each other, as Chromium's does on a
+	 * CPU with cores to spare. Work cut into several graphs is then done
+	 * sooner (the tools' bands). Default 0.
+	 */
+	readMsPerMegabyte?: number;
+	/**
 	 * A narrower stand-in, as a browser's backend that has less, to see that
 	 * guest programs ask before they use: operations it lacks (its builder
 	 * has no such method and its limits no such entry), the only data types
@@ -211,8 +221,8 @@ export class FakeContext implements MlContextLike {
 	}
 
 	/** @internal */
-	_later<T>(f: () => T): Promise<T> {
-		const ms = this.#ml.delayMs;
+	_later<T>(f: () => T, more = 0): Promise<T> {
+		const ms = this.#ml.delayMs + more;
 		return new Promise<T>((res, rej) => {
 			const go = (): void => {
 				try {
@@ -286,7 +296,7 @@ export class FakeContext implements MlContextLike {
 			// Into the caller's buffer, when the promise resolves, as a browser writes it.
 			new Uint8Array(outputData.buffer, outputData.byteOffset, outputData.byteLength).set(new Uint8Array(copy));
 			return undefined;
-		});
+		}, this.#ml.readMsPerMegabyte * copy.byteLength / 2 ** 20);
 	}
 
 	dispatch(graph: MlGraphLike, inputs: Record<string, MlTensorLike>, outputs: Record<string, MlTensorLike>): void {
@@ -353,6 +363,7 @@ function wrap(dataType: string, v: Float64Array): Float64Array {
 export class FakeMl implements MlLike {
 	refuse: Error | undefined;
 	delayMs: number;
+	readonly readMsPerMegabyte: number;
 	readonly without: ReadonlySet<string>;
 	readonly types: readonly string[] | undefined;
 	readonly opTypes: Readonly<Record<string, string[]>>;
@@ -365,6 +376,7 @@ export class FakeMl implements MlLike {
 	constructor(opts: FakeMlOptions = {}) {
 		this.refuse = opts.refuse;
 		this.delayMs = opts.delayMs ?? 0;
+		this.readMsPerMegabyte = opts.readMsPerMegabyte ?? 0;
 		this.without = new Set(opts.without ?? []);
 		this.types = opts.types;
 		this.opTypes = opts.opTypes ?? {};

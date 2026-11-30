@@ -1515,7 +1515,7 @@ and the boot does not wait for it.
 - Checked with `node test/nn/page-check.mjs` (testing.md): 2026-11-30,
   headless Chromium 158 with the WebNN feature, the dev server on a local
   base: worker mode, `--inline` and `--cpus 2` (the row, `kwbox nn test`
-  11 of 11, the tile's window with a 264x284 blur in 18 ms, the page's
+  12 of 12, the tile's window with a 264x276 blur in 6.6 ms, the page's
   keyboard), and `--no-feature` (the row's reason, no device, the window
   in C).
 

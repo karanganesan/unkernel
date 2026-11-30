@@ -104,7 +104,7 @@ describe("kwnn", { skip: noDriver }, () => {
 				await device(vm);
 				const lib = c.cpu === undefined ? await vm.exec("kwbox", ["nn", "test"]) : await vm.exec(NNTEST, ["pin", String(c.cpu), "kwbox", "nn", "test"]);
 				t.diagnostic(lib.stdout);
-				assert.match(lib.stdout, /kwnn test: 11 passed, 0 skipped, 0 failure\(s\)/, lib.stdout + lib.stderr);
+				assert.match(lib.stdout, /kwnn test: 12 passed, 0 skipped, 0 failure\(s\)/, lib.stdout + lib.stderr);
 				const raw = await vm.exec(NNTEST, ["ioctl", ...(c.cpu === undefined ? [] : [String(c.cpu)])]);
 				t.diagnostic(raw.stdout);
 				assert.match(raw.stdout, /^done 0 failure\(s\)$/m, raw.stdout + raw.stderr);
@@ -132,13 +132,13 @@ describe("kwnn", { skip: noDriver }, () => {
 			const r = await vm.exec("kwbox", ["nn", "blur", "-c", "-s", "2.5", "test:96x64", "/tmp/out.ppm"]);
 			t.diagnostic(r.stdout);
 			assert.equal(r.exitCode, 0, r.stdout + r.stderr);
-			assert.match(r.stdout, /^96x64, sigma 2\.5 \(17 taps\), graph (plain|sliced|folded)(\+split)?, padding reflection, bytes in, bytes out, on cpu$/m);
+			assert.match(r.stdout, /^96x64, sigma 2\.5 \(17 taps\), graph (plain|sliced|folded)(\+split)?( in \d bands)?, padding reflection, bytes in, bytes out, on cpu$/m);
 			assert.match(r.stdout, /the pictures differ by at most [01] of 255/);
 			const out = await vm.exec("sh", ["-c", "head -c 13 /tmp/out.ppm; wc -c < /tmp/out.ppm"]);
 			assert.equal(out.stdout, `P6\n96 64\n255\n${13 + 96 * 64 * 3}\n`);
 			// Each way of building the graph, with a kernel long enough to be cut (55 taps): the same pixels.
 			for (const way of ["plain", "sliced", "folded", "sliced+split", "folded+split"]) {
-				const w = await vm.exec("kwbox", ["nn", "blur", "-c", "-p", way, "-s", "9", "test:128x96", "/tmp/way.ppm"]);
+				const w = await vm.exec("kwbox", ["nn", "blur", "-c", "-p", way, "-b", "1", "-s", "9", "test:128x96", "/tmp/way.ppm"]);
 				assert.equal(w.exitCode, 0, `${way}: ${w.stdout}${w.stderr}`);
 				assert.match(w.stdout, new RegExp(`^128x96, sigma 9 \\(55 taps\\), graph ${way.replace("+", "\\+")}, padding reflection, bytes in, bytes out, on cpu$`, "m"), w.stdout);
 				assert.match(w.stdout, /the pictures differ by at most [01] of 255/, `${way}: ${w.stdout}`);
@@ -147,6 +147,42 @@ describe("kwnn", { skip: noDriver }, () => {
 			const v = await vm.exec("kwbox", ["nn", "blur", "-v", "-s", "9", "test:128x96", "/tmp/way.ppm"]);
 			assert.match(v.stdout, /^tuned +in [\d.]+ ms on a 128x96 picture: folded\+split [\d.]+ ms, sliced\+split [\d.]+ ms, folded [\d.]+ ms, sliced [\d.]+ ms, plain [\d.]+ ms$/m, v.stdout);
 			assert.equal((await vm.exec("kwbox", ["nn", "blur", "-p", "fast", "test:16x16", "/tmp/way.ppm"])).exitCode, 2);
+			// The picture in bands, a graph each in one job: the same bytes as in one, each way, where a band is
+			// shorter than the kernel reaches (4 bands of 24 rows, 27 beyond each) and where the rows do not divide.
+			assert.equal((await vm.exec("kwbox", ["nn", "blur", "-b", "1", "-s", "9", "test:128x96", "/tmp/one.ppm"])).exitCode, 0);
+			for (const [way, bands, size] of [["plain", 2, "128x96"], ["sliced", 3, "128x96"], ["folded", 2, "128x96"], ["sliced+split", 3, "128x96"], ["folded+split", 4, "128x96"]] as const) {
+				const b = await vm.exec("sh", ["-c", `kwbox nn blur -c -p ${way} -b ${bands} -s 9 test:${size} /tmp/bands.ppm && cmp /tmp/one.ppm /tmp/bands.ppm`]);
+				assert.equal(b.exitCode, 0, `${way} in ${bands} bands: ${b.stdout}${b.stderr}`);
+				// (4 bands of 24 rows are fewer than the kernel reaches: 3 are built)
+				assert.match(b.stdout, new RegExp(`graph ${way.replace("+", "\\+")} in ${Math.min(bands, 3)} bands, padding reflection`), b.stdout);
+				assert.match(b.stdout, /the pictures differ by at most [01] of 255/, `${way} in ${bands} bands: ${b.stdout}`);
+			}
+			const odd = await vm.exec("sh", ["-c", "kwbox nn blur -b 1 -s 2 test:67x131 /tmp/one.ppm && kwbox nn blur -c -b 8 -s 2 test:67x131 /tmp/bands.ppm && cmp /tmp/one.ppm /tmp/bands.ppm"]);
+			assert.equal(odd.exitCode, 0, odd.stdout + odd.stderr);
+			assert.match(odd.stdout, /in 8 bands, .*\n(.*\n)*.*differ by at most [01] of 255/, odd.stdout);
+			// What the search for the bands tried is said too (this stand-in computes one thing at a time: two are no faster,
+			// but for what its JavaScript speeds up by meanwhile).
+			assert.match(v.stdout, /^bands +in [\d.]+ ms on the picture: 1 [\d.]+ ms, 2 [\d.]+ ms/m, v.stdout);
+			assert.equal((await vm.exec("kwbox", ["nn", "blur", "-b", "9", "test:16x16", "/tmp/way.ppm"])).exitCode, 2);
+		} finally {
+			vm.stop();
+		}
+	});
+
+	test("bands: a host that computes graphs beside each other gets the blur in several", { timeout: 600000 }, async (t) => {
+		// A stand-in whose reads take time by their size, each by itself (nn-fake.ts readMsPerMegabyte): 40 ms for this picture in one.
+		const vm = await createKernel({ kernel: testKernel, nn: { fake: { readMsPerMegabyte: 40 / (96 * 64 * 4 / 2 ** 20) } }, mounts, log: () => {} });
+		try {
+			await device(vm);
+			const r = await vm.exec("kwbox", ["nn", "blur", "-c", "-v", "-s", "2.5", "test:96x64", "/tmp/out.ppm"]);
+			t.diagnostic(r.stdout);
+			assert.equal(r.exitCode, 0, r.stdout + r.stderr);
+			assert.match(r.stdout, /^96x64, sigma 2\.5 \(17 taps\), graph [a-z+]+ in [2-4] bands, padding reflection, bytes in, bytes out, on cpu$/m);
+			assert.match(r.stdout, /^bands +in [\d.]+ ms on the picture: 1 [\d.]+ ms, 2 [\d.]+ ms/m);
+			assert.match(r.stdout, /the pictures differ by at most [01] of 255/);
+			const d = await vm.exec("kwbox", ["nn", "devices", "96x64"]);
+			assert.match(d.stdout, /^default +not said +cpu +[a-z+]+ +[2-4] +[\d.]+ ms +\d+ ms$/m, d.stdout);
+			assert.equal(await trouble(vm), "");
 		} finally {
 			vm.stop();
 		}
@@ -155,20 +191,20 @@ describe("kwnn", { skip: noDriver }, () => {
 	test("narrower hosts: the tool asks before it uses", { timeout: 600000 }, async (t) => {
 		// Stand-ins that have less, as a browser's backends differ (nn-fake.ts FakeMlOptions): what the blur's first line must say,
 		// or that it cannot be built; the tool's tests pass on each, skipping what is not there.
-		const blur = (what: string) => new RegExp(`^96x64, sigma 3 \\(19 taps\\), graph ${what}, on cpu$`, "m");
+		const blur = (way: string, what: string) => new RegExp(`^96x64, sigma 3 \\(19 taps\\), graph ${way}( in \\d bands)?, ${what}, on cpu$`, "m");
 		for (const c of [
-			{ fake: { without: ["reverse", "quantizeLinear", "dequantizeLinear"] }, blur: blur("plain, padding reflection, bytes in, bytes out") },
-			{ fake: { opTypes: { cast: ["float32", "int32"] } }, blur: blur("[a-z+]+, padding reflection, float32 in, bytes out") },
-			{ fake: { types: ["float32", "int32", "uint8", "int8"], layout: "nchw" as const }, blur: blur("[a-z+]+, padding reflection, bytes in, bytes out") },
-			{ fake: { types: ["float32"] }, blur: blur("[a-z+]+, padding reflection, float32 in, float32 out") },
-			{ fake: { without: ["pad", "slice"] }, blur: blur("plain, padding zeros, bytes in, bytes out") },
+			{ fake: { without: ["reverse", "quantizeLinear", "dequantizeLinear"] }, blur: blur("plain", "padding reflection, bytes in, bytes out") },
+			{ fake: { opTypes: { cast: ["float32", "int32"] } }, blur: blur("[a-z+]+", "padding reflection, float32 in, bytes out") },
+			{ fake: { types: ["float32", "int32", "uint8", "int8"], layout: "nchw" as const }, blur: blur("[a-z+]+", "padding reflection, bytes in, bytes out") },
+			{ fake: { types: ["float32"] }, blur: blur("[a-z+]+", "padding reflection, float32 in, float32 out") },
+			{ fake: { without: ["pad", "slice"] }, blur: blur("plain", "padding zeros, bytes in, bytes out") },
 			{ fake: { without: ["conv2d"] }, blur: null, skipped: 1 },
 		]) {
 			const vm = await createKernel({ kernel: testKernel, nn: { fake: c.fake }, mounts, log: () => {} });
 			try {
 				await device(vm);
 				const tests = await vm.exec("kwbox", ["nn", "test"]);
-				assert.match(tests.stdout, new RegExp(`kwnn test: ${11 - (c.skipped ?? 0)} passed, ${c.skipped ?? 0} skipped, 0 failure\\(s\\)`), `${JSON.stringify(c.fake)}: ${tests.stdout}${tests.stderr}`);
+				assert.match(tests.stdout, new RegExp(`kwnn test: ${12 - (c.skipped ?? 0)} passed, ${c.skipped ?? 0} skipped, 0 failure\\(s\\)`), `${JSON.stringify(c.fake)}: ${tests.stdout}${tests.stderr}`);
 				const r = await vm.exec("kwbox", ["nn", "blur", "-c", "-s", "3", "test:96x64", "/tmp/o.ppm"]);
 				t.diagnostic(`${JSON.stringify(c.fake)}: ${(r.stdout + r.stderr).split("\n")[0]}`);
 				if (c.blur) {
@@ -195,9 +231,9 @@ describe("kwnn", { skip: noDriver }, () => {
 			const all = await vm.exec("kwbox", ["nn", "devices", "96x64"]);
 			t.diagnostic(all.stdout);
 			assert.equal(all.exitCode, 0, all.stdout + all.stderr);
-			assert.match(all.stdout, /^default +no +cpu +[a-z+]+ +[\d.]+ ms +\d+ ms$/m);
-			assert.match(all.stdout, /^cpu +no +cpu +[a-z+]+ +[\d.]+ ms +\d+ ms$/m);
-			assert.match(all.stdout, /^gpu +yes +gpu +[a-z+]+ +[\d.]+ ms +\d+ ms$/m);
+			assert.match(all.stdout, /^default +no +cpu +[a-z+]+ +\d +[\d.]+ ms +\d+ ms$/m);
+			assert.match(all.stdout, /^cpu +no +cpu +[a-z+]+ +\d +[\d.]+ ms +\d+ ms$/m);
+			assert.match(all.stdout, /^gpu +yes +gpu +[a-z+]+ +\d +[\d.]+ ms +\d+ ms$/m);
 			assert.match(all.stdout, /^npu +no context: context: NotSupportedError: /m);
 			const gpu = await vm.exec("kwbox", ["nn", "-d", "gpu", "info"]);
 			assert.match(gpu.stdout, /^asked for +gpu: \{"deviceType":"gpu","powerPreference":"high-performance","accelerated":true\}\naccelerated +yes$/m, gpu.stdout);
@@ -369,7 +405,7 @@ describe("kwnn", { skip: noDriver }, () => {
 				assert.equal(await trouble(vm2), "");
 				if (c.nn) {
 					const r = await vm2.exec("kwbox", ["nn", "test"]);
-					assert.match(r.stdout, /kwnn test: 11 passed, 0 skipped, 0 failure\(s\)/, r.stdout + r.stderr);
+					assert.match(r.stdout, /kwnn test: 12 passed, 0 skipped, 0 failure\(s\)/, r.stdout + r.stderr);
 				}
 			} finally {
 				vm2.stop();

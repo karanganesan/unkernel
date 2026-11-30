@@ -148,6 +148,14 @@ static int limit_has(kwnn *nn, const char *path, const char *type)
  * "plain" up to 25 taps and 8 times beyond (.agents/nn.md, The demo); what
  * a GPU or an NPU prefers, the tuning finds. Every way gives the same
  * pixels as blur_cpu() to within 1 of 255.
+ *
+ * And the picture can be cut into bands of rows, a graph for each, which
+ * takes its band with the rows above and below that the kernel reaches
+ * and gives the band blurred; one job computes them all
+ * (kwnn_compute_all()). A browser that computes graphs at the same time
+ * (Chromium's does, on the CPU a graph a thread) is then done sooner, and
+ * the pixels are the same. How many bands is measured as well, on the
+ * picture itself (blur_bands_step()).
  */
 #define BLUR_CHUNK 25	/* the longest kernel XNNPACK's depthwise convolution takes in one pass: a candidate, kept where it measures faster */
 
@@ -177,7 +185,16 @@ static const struct blur_plan *blur_plan_named(const char *name)
 	return NULL;
 }
 
-/* What tuning found: the fastest way for kernels up to BLUR_CHUNK taps, and for longer ones; and what the last tuning tried. */
+#define BLUR_BANDS 8	/* at most */
+static const int blur_band_counts[] = { 1, 2, 3, 4, 6, BLUR_BANDS };	/* the counts tried, in this order */
+#define BLUR_BAND_COUNTS (sizeof(blur_band_counts) / sizeof(blur_band_counts[0]))
+
+/*
+ * What tuning found: the fastest way for kernels up to BLUR_CHUNK taps,
+ * and for longer ones, and what the last tuning of the ways tried; and for
+ * each of the two the bands that are fastest on a picture of
+ * bands_w x bands_h.
+ */
 struct blur_tuning {
 	int have[2];
 	struct blur_plan plan[2];
@@ -189,16 +206,39 @@ struct blur_tuning {
 	int probe_w, probe_h;
 	double ms;	/* what the tuning took */
 	struct blur *caps;	/* what the context takes, asked once (blur_caps()) */
+	/* The bands (blur_bands_step()): the count kept so far, the next to try (an index, BLUR_BAND_COUNTS: all tried), what each took. */
+	int bands[2], bands_next[2], bands_w, bands_h;
+	double bands_ms[2][BLUR_BAND_COUNTS], bands_took[2], bands_built[2];	/* (built: what building the count kept took, 0: it was not built here) */
+	void *room_in, *room_out;	/* the device's memory for the timed runs */
+	size_t room;
 };
 
 struct blur {
-	kwnn_graph *graph;
+	kwnn_graph *graphs[BLUR_BANDS];	/* one for each band */
+	int bands, cut[BLUR_BANDS + 1];	/* band i is rows [cut[i], cut[i + 1]) */
+	int reach;	/* the rows above and below a band that its graph takes too: the kernel's half */
 	int bytes_in, bytes_out;
 	const char *padding;
 	struct blur_plan plan;
 	/* what the context takes (blur_caps()) */
 	int can_reflect, reflect_bytes, can_fold, can_quant, can_round;
 };
+
+static void blur_free(struct blur *bl)
+{
+	for (int i = 0; i < bl->bands; i++)
+		kwnn_graph_free(bl->graphs[i]);
+	bl->bands = 0;
+}
+
+/* Forget what was tuned (for another context); @nn is the context it was tuned on, NULL if that is gone. */
+static void blur_tuning_reset(kwnn *nn, struct blur_tuning *t)
+{
+	if (nn)
+		kwnn_free(nn, t->room_in), kwnn_free(nn, t->room_out);
+	free(t->caps);
+	memset(t, 0, sizeof(*t));
+}
 
 static void blur_caps(kwnn *nn, struct blur *bl)
 {
@@ -216,13 +256,14 @@ static void blur_caps(kwnn *nn, struct blur *bl)
 	bl->can_fold = kwnn_has_operation(nn, "transpose") && kwnn_has_operation(nn, "reshape");
 }
 
-// Room for a convolution's filter, kept: a constant's bytes are read during kwnn_constant(), and memory that
-// was written before costs no page faults, which were most of a build's time on the guest's side (5 ms for
-// 256 KB of new pages).
-static float *blur_filter(size_t n)
+// A convolution's filter: the @len taps at @g for each of @c channels. Its room is kept: a constant's bytes are
+// read during kwnn_constant(), and memory that was written before costs no page faults, which were most of a
+// build's time on the guest's side (5 ms for 256 KB of new pages). Filled by doubling, a few large copies.
+static float *blur_filter(const float *g, size_t len, size_t c)
 {
 	static float *room;
 	static size_t have;
+	size_t n = len * c;
 
 	if (n > have) {
 		float *p = realloc(room, n * sizeof(float));
@@ -231,42 +272,57 @@ static float *blur_filter(size_t n)
 			return NULL;
 		room = p, have = n;
 	}
+	memcpy(room, g, len * sizeof(float));
+	for (size_t at = len; at < n;) {
+		size_t more = at < n - at ? at : n - at;
+
+		memcpy(room + at, room, more * sizeof(float));
+		at += more;
+	}
 	return room;
 }
 
-// @y, of @dims (nhwc), with r mirrored elements before and after along @axis; @dims grows.
-static kwnn_operand blur_reflect(kwnn_builder *b, kwnn_operand y, unsigned axis, unsigned r, unsigned dims[4])
+// @y, of @dims (nhwc), with @before mirrored elements before it and @after after it along @axis; @dims grows.
+static kwnn_operand blur_reflect(kwnn_builder *b, kwnn_operand y, unsigned axis, unsigned before, unsigned after, unsigned dims[4])
 {
 	unsigned start[4] = { 0, 0, 0, 0 }, size[4] = { dims[0], dims[1], dims[2], dims[3] };
-	kwnn_operand lo, hi;
+	kwnn_operand lo = 0, hi = 0;
 
-	start[axis] = 1, size[axis] = r;
-	lo = kwnn_call(b, "slice", "[%o, %*u, %*u]", y, 4u, start, 4u, size);
-	lo = kwnn_call(b, "reverse", "[%o, {'axes': [%u]}]", lo, axis);
-	start[axis] = dims[axis] - 1 - r;
-	hi = kwnn_call(b, "slice", "[%o, %*u, %*u]", y, 4u, start, 4u, size);
-	hi = kwnn_call(b, "reverse", "[%o, {'axes': [%u]}]", hi, axis);
-	dims[axis] += 2 * r;
-	return kwnn_call(b, "concat", "[[%o, %o, %o], %u]", lo, y, hi, axis);
+	if (before) {
+		start[axis] = 1, size[axis] = before;
+		lo = kwnn_call(b, "slice", "[%o, %*u, %*u]", y, 4u, start, 4u, size);
+		lo = kwnn_call(b, "reverse", "[%o, {'axes': [%u]}]", lo, axis);
+	}
+	if (after) {
+		start[axis] = dims[axis] - 1 - after, size[axis] = after;
+		hi = kwnn_call(b, "slice", "[%o, %*u, %*u]", y, 4u, start, 4u, size);
+		hi = kwnn_call(b, "reverse", "[%o, {'axes': [%u]}]", hi, axis);
+	}
+	dims[axis] += before + after;
+	if (before && after)
+		return kwnn_call(b, "concat", "[[%o, %o, %o], %u]", lo, y, hi, axis);
+	if (before)
+		return kwnn_call(b, "concat", "[[%o, %o], %u]", lo, y, axis);
+	return after ? kwnn_call(b, "concat", "[[%o, %o], %u]", y, hi, axis) : y;
 }
 
 // A depthwise convolution of @y, of @dims (nhwc), with the kernel g[0..k) along @axis (1 or 2), where @dims
 // shrinks by k - 1: in pieces of at most @chunk taps (0: in one), each over its own part of @y, summed.
-static kwnn_operand blur_conv(kwnn_builder *b, kwnn_operand y, const float *g, int k, unsigned axis, unsigned dims[4], int chunk, int zeros)
+// With @zeros (so many before and after), the convolution pads by itself, with zeros (whole kernels only).
+static kwnn_operand blur_conv(kwnn_builder *b, kwnn_operand y, const float *g, int k, unsigned axis, unsigned dims[4], int chunk, const unsigned *zeros)
 {
 	unsigned c = dims[3], n = dims[axis] - (k - 1);
 	int step = chunk > 0 && chunk < k ? chunk : k;
 	kwnn_operand sum = 0;
 
 	if (zeros) {
-		// Without pad: the convolution's own padding, zeros (whole kernels only).
-		unsigned shape[4] = { c, axis == 1 ? k : 1, axis == 2 ? k : 1, 1 }, r = k / 2, pads[4] = { axis == 1 ? r : 0, axis == 1 ? r : 0, axis == 2 ? r : 0, axis == 2 ? r : 0 };
-		float *f = blur_filter((size_t)c * k);
+		unsigned shape[4] = { c, axis == 1 ? k : 1, axis == 2 ? k : 1, 1 };
+		unsigned pads[4] = { axis == 1 ? zeros[0] : 0, axis == 1 ? zeros[1] : 0, axis == 2 ? zeros[0] : 0, axis == 2 ? zeros[1] : 0 };
+		float *f = blur_filter(g, k, c);
 
 		if (!f)
 			return 0;
-		for (unsigned i = 0; i < c; i++)
-			memcpy(f + (size_t)i * k, g, k * sizeof(float));
+		dims[axis] = n + zeros[0] + zeros[1];
 		return kwnn_call(b, "conv2d", "[%o, %o, {'inputLayout': 'nhwc', 'filterLayout': 'ohwi', 'groups': %u, 'padding': %*u}]", y,
 				 kwnn_constant(b, "float32", shape, 4, f, (size_t)c * k * sizeof(float)), c, 4u, pads);
 	}
@@ -274,13 +330,11 @@ static kwnn_operand blur_conv(kwnn_builder *b, kwnn_operand y, const float *g, i
 	for (int at = 0; at < k; at += step) {
 		int len = k - at < step ? k - at : step;
 		unsigned shape[4] = { c, axis == 1 ? len : 1, axis == 2 ? len : 1, 1 }, start[4] = { 0, 0, 0, 0 }, size[4] = { dims[0], dims[1], dims[2], c };
-		float *f = blur_filter((size_t)c * len);
+		float *f = blur_filter(g + at, len, c);
 		kwnn_operand part = y, o;
 
 		if (!f)
 			return 0;
-		for (unsigned i = 0; i < c; i++)
-			memcpy(f + (size_t)i * len, g + at, len * sizeof(float));
 		start[axis] = at, size[axis] = n + len - 1;
 		if (step < k)
 			part = kwnn_call(b, "slice", "[%o, %*u, %*u]", y, 4u, start, 4u, size);
@@ -292,10 +346,15 @@ static kwnn_operand blur_conv(kwnn_builder *b, kwnn_operand y, const float *g, i
 	return sum;
 }
 
-// The blur built one way; @mode is pad's where the plan pads. NULL where the context refuses it (kwnn_error() says why).
-static kwnn_graph *blur_way(kwnn *nn, const struct blur *bl, int w, int h, const float *g, int k, const struct blur_plan *plan, const char *mode)
+// The blur of rows [y0, y1) of a @w x @h picture built one way: a graph that takes those rows with up to k / 2
+// rows of the picture above and below them (what the picture does not have is mirrored, as its sides are) and
+// gives the rows blurred. @mode is pad's where the plan pads. NULL where the context refuses it (kwnn_error()
+// says why).
+static kwnn_graph *blur_way(kwnn *nn, const struct blur *bl, int w, int h, int y0, int y1, const float *g, int k, const struct blur_plan *plan, const char *mode)
 {
-	unsigned r = k / 2, dims[4] = { 1, h, w, 4 }, pads[4] = { 0, r, r, 0 }, swap[4] = { 0, 2, 1, 3 }, ones[4] = { 1, 1, 1, 1 }, shape[4];
+	unsigned r = k / 2, above = y0 < (int)r ? y0 : r, below = h - y1 < (int)r ? h - y1 : r, before = r - above, after = r - below;
+	unsigned dims[4] = { 1, y1 - y0 + above + below, w, 4 }, begin[4] = { 0, before, r, 0 }, end[4] = { 0, after, r, 0 };
+	unsigned swap[4] = { 0, 2, 1, 3 }, ones[4] = { 1, 1, 1, 1 }, shape[4], sides[2] = { r, r }, ends[2] = { before, after };
 	const char *names[] = { "blurred" };
 	const float one = 1;
 	const uint8_t zero = 0;
@@ -309,24 +368,24 @@ static kwnn_graph *blur_way(kwnn *nn, const struct blur *bl, int w, int h, const
 	if (plan->reflect) {
 		if (!floats && !bl->reflect_bytes)
 			y = kwnn_call(b, "cast", "[%o, 'float32']", y), floats = 1;
-		y = blur_reflect(b, y, 2, r, dims);
-		y = blur_reflect(b, y, 1, r, dims);
+		y = blur_reflect(b, y, 2, r, r, dims);
+		y = blur_reflect(b, y, 1, before, after, dims);
 	}
 	if (!floats)
 		y = kwnn_call(b, "cast", "[%o, 'float32']", y);
 	int zeros = !plan->reflect && !strcmp(mode, "zeros");	/* no pad at all: the convolutions pad, with zeros */
 
 	if (!plan->reflect && !zeros) {
-		y = kwnn_call(b, "pad", "[%o, %*u, %*u, {'mode': %s}]", y, 4u, pads, 4u, pads, mode);
-		dims[1] += 2 * r, dims[2] += 2 * r;
+		y = kwnn_call(b, "pad", "[%o, %*u, %*u, {'mode': %s}]", y, 4u, begin, 4u, end, mode);
+		dims[1] += before + after, dims[2] += 2 * r;
 	}
-	// y: float32 [1, h + 2r, w + 2r, 4]
+	// y: float32 [1, y1 - y0 + 2r, w + 2r, 4]
 	if (plan->fold) {
 		// along x: the picture turned, each column's pixels the channels
 		y = kwnn_call(b, "transpose", "[%o, {'permutation': %*u}]", y, 4u, swap);
 		shape[0] = 1, shape[1] = dims[2], shape[2] = 1, shape[3] = dims[1] * 4;
 		y = kwnn_call(b, "reshape", "[%o, %*u]", y, 4u, shape);
-		y = blur_conv(b, y, g, k, 1, shape, plan->chunk, 0);
+		y = blur_conv(b, y, g, k, 1, shape, plan->chunk, NULL);
 		dims[2] = shape[1];
 		shape[2] = dims[1], shape[3] = 4;
 		y = kwnn_call(b, "reshape", "[%o, %*u]", y, 4u, shape);
@@ -334,12 +393,12 @@ static kwnn_graph *blur_way(kwnn *nn, const struct blur *bl, int w, int h, const
 		// along y: each row's pixels the channels
 		shape[0] = 1, shape[1] = dims[1], shape[2] = 1, shape[3] = dims[2] * 4;
 		y = kwnn_call(b, "reshape", "[%o, %*u]", y, 4u, shape);
-		y = blur_conv(b, y, g, k, 1, shape, plan->chunk, 0);
+		y = blur_conv(b, y, g, k, 1, shape, plan->chunk, NULL);
 		dims[1] = shape[1];
 		y = kwnn_call(b, "reshape", "[%o, %*u]", y, 4u, dims);
 	} else {
-		y = blur_conv(b, y, g, k, 2, dims, plan->chunk, zeros);
-		y = blur_conv(b, y, g, k, 1, dims, plan->chunk, zeros);
+		y = blur_conv(b, y, g, k, 2, dims, plan->chunk, zeros ? sides : NULL);
+		y = blur_conv(b, y, g, k, 1, dims, plan->chunk, zeros ? ends : NULL);
 	}
 	if (bl->bytes_out && bl->can_quant && (plan->quant || !bl->can_round)) {
 		y = kwnn_call(b, "quantizeLinear", "[%o, %o, %o]", y, kwnn_constant(b, "float32", ones, 4, &one, sizeof(one)),
@@ -349,6 +408,31 @@ static kwnn_graph *blur_way(kwnn *nn, const struct blur *bl, int w, int h, const
 		y = kwnn_call(b, "cast", "[%o, 'uint8']", kwnn_call(b, "roundEven", "[%o]", y));
 	}
 	return kwnn_build(b, names, &y, 1);
+}
+
+// The blur built one way in @bands bands of about as many rows each: bl->graphs. -1 where the context refuses it.
+static int blur_make(kwnn *nn, struct blur *bl, int w, int h, const float *g, int k, const struct blur_plan *plan, const char *mode, int bands)
+{
+	bl->plan = *plan;
+	bl->reach = k / 2;
+	bl->bands = 0;
+	for (int i = 0; i <= bands; i++)
+		bl->cut[i] = (int)((int64_t)i * h / bands);
+	for (int i = 0; i < bands; i++) {
+		bl->graphs[i] = blur_way(nn, bl, w, h, bl->cut[i], bl->cut[i + 1], g, k, plan, mode);
+		if (!bl->graphs[i]) {
+			blur_free(bl);
+			return -1;
+		}
+		bl->bands = i + 1;
+	}
+	return 0;
+}
+
+// Can the picture be cut into so many bands for this kernel: each at least as many rows as the kernel reaches, and 16?
+static int blur_bands_fit(int h, int k, int bands)
+{
+	return bands == 1 || (bands <= BLUR_BANDS && h / bands >= k / 2 && h / bands >= 16);
 }
 
 // Can @plan be built for this picture at all (before the context is asked)?
@@ -362,7 +446,6 @@ static int blur_plan_fits(const struct blur *bl, const struct blur_plan *plan, i
 }
 
 static int blur_run(struct blur *bl, const uint8_t *src, uint8_t *dst, int w, int h, float *fin, float *fout);
-static double blur_now_ms(void);
 
 /*
  * Find the fastest way for kernels of @k taps: each way that fits, built
@@ -391,9 +474,9 @@ static void blur_tune(kwnn *nn, struct blur *bl, struct blur_tuning *t, int w, i
 
 		if ((!class && !plan->chunk && plan->reflect) || !blur_plan_fits(bl, plan, pw, ph, k))
 			continue;
-		probe.plan = *plan;
-		probe.graph = blur_way(nn, bl, pw, ph, g, k, plan, "reflection");
-		for (int run = 0; probe.graph && run < 5; run++) {
+		int built = !blur_make(nn, &probe, pw, ph, g, k, plan, "reflection", 1);
+
+		for (int run = 0; built && run < 5; run++) {
 			double r0 = blur_now_ms(), took;
 
 			if (blur_run(&probe, src, dst, pw, ph, fin, fout)) {
@@ -407,7 +490,8 @@ static void blur_tune(kwnn *nn, struct blur *bl, struct blur_tuning *t, int w, i
 			if (run == 0)
 				break;
 		}
-		kwnn_graph_free(probe.graph);
+		if (built)
+			blur_free(&probe);
 		t->tried[t->ntried].plan = *plan;
 		t->tried[t->ntried++].ms = ms;
 		if (ms >= 0 && (best < 0 || ms < t->tried[best].ms))
@@ -419,17 +503,35 @@ static void blur_tune(kwnn *nn, struct blur *bl, struct blur_tuning *t, int w, i
 	t->ms = blur_now_ms() - t0;
 }
 
+// The bands a blur of this picture and kernel is built in when none are asked for: as many as were found fastest
+// for such a kernel on this picture so far, or fewer where it reaches too far for those; one before any were tried.
+static int blur_bands_for(const struct blur_tuning *t, int w, int h, int k)
+{
+	int bands = t && t->bands_w == w && t->bands_h == h && t->bands[k > BLUR_CHUNK] ? t->bands[k > BLUR_CHUNK] : 1;
+
+	while (!blur_bands_fit(h, k, bands))
+		bands--;
+	return bands;
+}
+
+// Is the search for the bands of such kernels on this picture over (blur_bands_step())?
+static int blur_bands_settled(const struct blur_tuning *t, int w, int h, int k)
+{
+	return t->bands_w == w && t->bands_h == h && t->bands_next[k > BLUR_CHUNK] >= (int)BLUR_BAND_COUNTS;
+}
+
 /*
  * The blur for a @w x @h picture and the kernel g[0..k): the way @forced
  * names, or the fastest (tuned here once, remembered in @t), and where
  * that one cannot be built for this picture the next that can; last the
- * plain way with whatever padding the context has. 0, or -1 with a line
- * on stderr.
+ * plain way with whatever padding the context has. In @bands bands; 0: as
+ * many as were found fastest for such a picture and kernel so far (@t,
+ * blur_bands_step()), one without. 0, or -1 with a line on stderr.
  */
-static int blur_graph(kwnn *nn, struct blur *bl, int w, int h, const float *g, int k, struct blur_tuning *t, const struct blur_plan *forced)
+static int blur_graph(kwnn *nn, struct blur *bl, int w, int h, const float *g, int k, struct blur_tuning *t, const struct blur_plan *forced, int bands)
 {
 	static const char *const modes[] = { "reflection", "edge", "constant", "zeros" };
-	int class = k > BLUR_CHUNK;
+	int class = k > BLUR_CHUNK, built = 0;
 	char why[512] = "";
 
 	if (t && t->caps) {
@@ -439,57 +541,181 @@ static int blur_graph(kwnn *nn, struct blur *bl, int w, int h, const float *g, i
 		if (t && (t->caps = malloc(sizeof(*bl))))
 			*t->caps = *bl;
 	}
-	bl->graph = NULL;
+	bl->bands = 0;
 	bl->padding = "reflection";
 	if (!forced && t && !t->have[class])
 		blur_tune(nn, bl, t, w, h, g, k);
+	if (!bands)
+		bands = blur_bands_for(t, w, h, k);
+	while (!blur_bands_fit(h, k, bands))
+		bands--;
 	const struct blur_plan *first = forced ? forced : t ? &t->plan[class] : &blur_plans[0];
 	// The chosen way; where this picture cannot have it, the others that mirror by slices, in their order.
-	for (int i = -1; first->reflect && i < (int)BLUR_PLANS - 1 && !bl->graph; i++) {
+	for (int i = -1; first->reflect && i < (int)BLUR_PLANS - 1 && !built; i++) {
 		const struct blur_plan *plan = i < 0 ? first : &blur_plans[i];
 
 		if (!plan->reflect || !blur_plan_fits(bl, plan, w, h, k))
 			continue;
-		bl->plan = *plan;
-		bl->graph = blur_way(nn, bl, w, h, g, k, plan, NULL);
-		if (!bl->graph && !*why)
+		built = !blur_make(nn, bl, w, h, g, k, plan, NULL, bands);
+		if (!built && !*why)
 			snprintf(why, sizeof(why), "%s", kwnn_error(nn));
 	}
 	// Reflection keeps the borders from darkening; a context without it pads with the edge, or zeros; one
 	// without pad lets the convolutions pad, which is zeros too.
-	for (unsigned m = 0; m < 4 && !bl->graph; m++) {
-		bl->plan = blur_plans[BLUR_PLANS - 1];
-		bl->graph = blur_way(nn, bl, w, h, g, k, &bl->plan, modes[m]);
+	for (unsigned m = 0; m < 4 && !built; m++) {
+		built = !blur_make(nn, bl, w, h, g, k, &blur_plans[BLUR_PLANS - 1], modes[m], bands);
 		bl->padding = modes[m];
-		if (!bl->graph && !*why)
+		if (!built && !*why)
 			snprintf(why, sizeof(why), "%s", kwnn_error(nn));
 	}
-	if (!bl->graph)
+	if (!built)
 		fprintf(stderr, "kwnn: the blur cannot be built here: %s\n", why);
-	return bl->graph ? 0 : -1;
+	return built ? 0 : -1;
 }
 
-// One blur of @src into @dst (RGBA bytes) on the graph.
+/*
+ * A blur's job: each band's graph with its rows of @src (and those above
+ * and below that it takes) and its rows of @dst, or of @fin and @fout
+ * where the context has no tensors of bytes. Returns the runs' count.
+ */
+static unsigned blur_runs(const struct blur *bl, const uint8_t *src, uint8_t *dst, int w, int h, float *fin, float *fout,
+			  struct kwnn_run runs[BLUR_BANDS], struct kwnn_io ios[2 * BLUR_BANDS])
+{
+	size_t row = (size_t)w * 4;
+
+	for (int i = 0; i < bl->bands; i++) {
+		int y0 = bl->cut[i], y1 = bl->cut[i + 1], above = y0 < bl->reach ? y0 : bl->reach, below = h - y1 < bl->reach ? h - y1 : bl->reach;
+		size_t from = (size_t)(y0 - above) * row, nin = (size_t)(y1 - y0 + above + below) * row, to = (size_t)y0 * row, nout = (size_t)(y1 - y0) * row;
+		struct kwnn_io *in = &ios[2 * i], *out = in + 1;
+
+		in->name = "image", out->name = "blurred";
+		if (bl->bytes_in)
+			in->data = (void *)(src + from), in->size = nin;
+		else
+			in->data = fin + from, in->size = nin * sizeof(float);
+		if (bl->bytes_out)
+			out->data = dst + to, out->size = nout;
+		else
+			out->data = fout + to, out->size = nout * sizeof(float);
+		runs[i] = (struct kwnn_run){ bl->graphs[i], in, 1, out, 1 };
+	}
+	return bl->bands;
+}
+
+// One blur of @src into @dst (RGBA bytes) on the graphs.
 static int blur_run(struct blur *bl, const uint8_t *src, uint8_t *dst, int w, int h, float *fin, float *fout)
 {
 	size_t n = (size_t)w * h * 4;
-	struct kwnn_io in = { "image", (void *)src, n }, out = { "blurred", dst, n };
+	struct kwnn_run runs[BLUR_BANDS];
+	struct kwnn_io ios[2 * BLUR_BANDS];
 
-	if (!bl->bytes_in) {
+	if (!bl->bytes_in)
 		for (size_t i = 0; i < n; i++)
 			fin[i] = src[i];
-		in.data = fin;
-		in.size = n * sizeof(float);
-	}
-	if (!bl->bytes_out) {
-		out.data = fout;
-		out.size = n * sizeof(float);
-	}
-	if (kwnn_compute(bl->graph, &in, 1, &out, 1))
+	if (kwnn_compute_all(runs, blur_runs(bl, src, dst, w, h, fin, fout, runs, ios)))
 		return -1;
 	if (!bl->bytes_out)
 		for (size_t i = 0; i < n; i++)
 			dst[i] = (uint8_t)lrintf(fout[i] < 0 ? 0 : fout[i] > 255 ? 255 : fout[i]);
+	return 0;
+}
+
+// What a blur on the graphs takes, the data in the device's memory @in and @out as they are: the least of three
+// runs after a first one, which prepares the graphs; of one run where it takes 30 ms, and the first run itself
+// where that takes a quarter of a second. < 0 where it fails.
+static double blur_time(struct blur *bl, void *in, void *out, int w, int h)
+{
+	struct kwnn_run runs[BLUR_BANDS];
+	struct kwnn_io ios[2 * BLUR_BANDS];
+	unsigned n = blur_runs(bl, in, out, w, h, in, out, runs, ios);
+	double ms = -1;
+
+	for (int run = 0; run < 4; run++) {
+		double t0 = blur_now_ms(), took;
+
+		if (kwnn_compute_all(runs, n))
+			return -1;
+		took = blur_now_ms() - t0;
+		if (run == 0 && took <= 250)
+			continue;
+		ms = ms < 0 || took < ms ? took : ms;
+		if (took > 30)
+			break;
+	}
+	return ms;
+}
+
+/*
+ * One step of finding how many bands are fastest for this picture and
+ * this class of kernel: @bl, the blur as it is built, is timed, and then
+ * with each call the next count is built and timed, and takes @bl's place
+ * where it is faster by a tenth (less is what two timings differ by
+ * anyway); the first that is not ends the search.
+ * The timed runs are on memory of the device that the guest never
+ * touches (any data takes as long). Returns 1 while there is more to try.
+ */
+static int blur_bands_step(kwnn *nn, struct blur *bl, struct blur_tuning *t, int w, int h, const float *g, int k)
+{
+	int class = k > BLUR_CHUNK, at;
+	size_t n = (size_t)w * h * 4 * (bl->bytes_in && bl->bytes_out ? 1 : sizeof(float));
+	double t0 = blur_now_ms(), ms, built;
+	struct blur next;
+
+	if (t->bands_w != w || t->bands_h != h) {
+		memset(t->bands, 0, sizeof(t->bands)), memset(t->bands_next, 0, sizeof(t->bands_next));
+		memset(t->bands_took, 0, sizeof(t->bands_took)), memset(t->bands_built, 0, sizeof(t->bands_built));
+		t->bands_w = w, t->bands_h = h;
+	}
+	at = t->bands_next[class];
+	if (at >= (int)BLUR_BAND_COUNTS)
+		return 0;
+	if (t->room < n) {
+		kwnn_free(nn, t->room_in), kwnn_free(nn, t->room_out);
+		t->room_in = kwnn_alloc(nn, n), t->room_out = kwnn_alloc(nn, n);
+		t->room = t->room_in && t->room_out ? n : 0;
+	}
+	if (!t->room)
+		goto settled;
+	if (!at) {
+		// The blur as it is: the time to beat.
+		for (at = 0; at < (int)BLUR_BAND_COUNTS && blur_band_counts[at] != bl->bands; at++)
+			;
+		if (at == (int)BLUR_BAND_COUNTS || (ms = blur_time(bl, t->room_in, t->room_out, w, h)) < 0)
+			goto settled;
+		for (int i = 0; i < (int)BLUR_BAND_COUNTS; i++)
+			t->bands_ms[class][i] = -1;
+		t->bands_ms[class][at] = ms;
+		t->bands[class] = bl->bands;
+		t->bands_next[class] = at + 1;
+		if (at + 1 == (int)BLUR_BAND_COUNTS || !blur_bands_fit(h, k, blur_band_counts[at + 1]))
+			goto settled;
+		t->bands_took[class] += blur_now_ms() - t0;
+		return 1;
+	}
+	next = *bl;
+	if (!blur_bands_fit(h, k, blur_band_counts[at]) || blur_make(nn, &next, w, h, g, k, &bl->plan, bl->padding, blur_band_counts[at]))
+		goto settled;
+	built = blur_now_ms() - t0;
+	ms = blur_time(&next, t->room_in, t->room_out, w, h);
+	t->bands_ms[class][at] = ms;
+	for (int i = 0; ms >= 0 && i < at; i++)
+		if (t->bands_ms[class][i] >= 0 && ms > t->bands_ms[class][i] * 0.9)
+			ms = -1;
+	if (ms < 0) {
+		blur_free(&next);
+		goto settled;
+	}
+	blur_free(bl);
+	*bl = next;
+	t->bands[class] = bl->bands;
+	t->bands_built[class] = built;
+	t->bands_next[class] = at + 1;
+	t->bands_took[class] += blur_now_ms() - t0;
+	return at + 1 < (int)BLUR_BAND_COUNTS;
+settled:
+	t->bands[class] = t->bands[class] ? t->bands[class] : bl->bands;
+	t->bands_next[class] = BLUR_BAND_COUNTS;
+	t->bands_took[class] += blur_now_ms() - t0;
 	return 0;
 }
 

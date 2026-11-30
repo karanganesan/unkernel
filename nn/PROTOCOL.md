@@ -93,7 +93,10 @@ context has no id: it is the file.
 - `compute` is the common inference in one message: the host keeps a
   tensor for each of the graph's inputs and outputs (made at the graph's
   first `compute`), writes the given inputs, dispatches, and reads the
-  given outputs. Inputs left out keep what they held.
+  given outputs. Inputs left out keep what they held. A job of several
+  `compute` messages, a graph each, dispatches them all before any read
+  is waited for, so a browser that computes graphs beside each other
+  does (`kwnn_compute_all()`).
 - `data` and `append` send a constant too large for one job's buffers in
   parts: `data` makes an object of `size` bytes, `append` fills it in
   order, and a `constant` with `data` takes it.

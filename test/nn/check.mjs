@@ -222,13 +222,13 @@ if (feature) {
 	if (st.devices) {
 		// Each kind of device the browser is asked for: the default one must blur; the others say what they were given.
 		show("devices");
-		const rows = [...st.devices.stdout.matchAll(/^(default|cpu|gpu|npu) +(\S+(?: said)?) +(\S+(?: said)?) +([a-z+]+) +([\d.]+) ms/gm)];
-		report("devices", st.devices.exitCode === 0 && rows.some((m) => m[1] === "default"), rows.map((m) => `${m[1]}: on ${m[3]}, ${m[5]} ms`).join("; "));
+		const rows = [...st.devices.stdout.matchAll(/^(default|cpu|gpu|npu) +(\S+(?: said)?) +(\S+(?: said)?) +([a-z+]+) +(\d) +([\d.]+) ms/gm)];
+		report("devices", st.devices.exitCode === 0 && rows.some((m) => m[1] === "default"), rows.map((m) => `${m[1]}: on ${m[3]}, ${m[6]} ms in ${m[5]} band${m[5] === "1" ? "" : "s"}`).join("; "));
 	}
 	if (r.direct) {
 		const d = r.direct;
 		const guest = /first run ([\d.]+) ms, then ([\d.]+) ms/.exec(st.blur?.stdout ?? "");
-		console.log(d.error ? `-- direct: ${d.error}` : `-- direct (the page's navigator.ml, no guest, the ${d.way} graph): build ${d.buildMs.toFixed(1)} ms, first run ${d.firstMs.toFixed(1)} ms, then ${d.bestMs.toFixed(1)} ms on ${d.devices ?? "?"}` +
+		console.log(d.error ? `-- direct: ${d.error}` : `-- direct (the page's navigator.ml, no guest, the ${d.way} graph${d.bands > 1 ? ` in ${d.bands} bands` : ""}): build ${d.buildMs.toFixed(1)} ms, first run ${d.firstMs.toFixed(1)} ms, then ${d.bestMs.toFixed(1)} ms on ${d.devices ?? "?"}` +
 			(guest ? `; through the guest ${guest[2]} ms: ${(Number(guest[2]) - d.bestMs).toFixed(1)} ms more (${((Number(guest[2]) / d.bestMs - 1) * 100).toFixed(0)}%)` : ""));
 	}
 } else {
@@ -245,12 +245,18 @@ if (feature) {
 if (st.cmd) show("cmd");
 if (r.gui) {
 	console.log(`-- the window (kwbox nn gui on a ${r.gui.size ?? "?"} display)`);
-	console.log((r.gui.error ?? r.gui.log.trimEnd().split("\n").filter((l) => !/ blur sigma/.test(l) || /ms=/.test(l)).slice(0, 4).concat(r.gui.log.match(/kwnn gui: (cpu|tests|quit)[^\n]*/g) ?? []).join("\n")).replace(/^/gm, "   "));
+	const lines = r.gui.log?.trimEnd().split("\n") ?? [];
+	console.log((r.gui.error ?? (has("--verbose") ? lines : lines.slice(0, 4).concat(r.gui.log.match(/kwnn gui: (cpu|tests|quit)[^\n]*/g) ?? [])).join("\n")).replace(/^/gm, "   "));
 	// One blur at a time: from the call to its event. Drifting: two in flight, counted in twenties.
-	const blurs = [...r.gui.log?.matchAll(/blur sigma=[\d.]+ taps=\d+ ms=([\d.]+) graph=/g) ?? []].map((m) => Number(m[1]));
+	const blurs = [...r.gui.log?.matchAll(/blur sigma=[\d.]+ taps=\d+ ms=([\d.]+)(?: step=[\d.]+)? graph=/g) ?? []].map((m) => Number(m[1]));
 	const rates = [...r.gui.log?.matchAll(/ms=([\d.]+) fps=([\d.]+)/g) ?? []].map((m) => [Number(m[1]), Number(m[2])]);
 	const mid = (a) => a.slice().sort((x, y) => x - y)[a.length >> 1];
 	const total = /quit after (\d+) blurs/.exec(r.gui.log ?? "")?.[1];
+	// The slider's steps, from the input to the blur: to the neighbours, whose graphs the window built ahead, and
+	// a press far along the slider, whose graph it builds then.
+	const steps = [...r.gui.log?.matchAll(/blur sigma=([\d.]+) taps=(\d+) ms=[\d.]+ step=([\d.]+)/g) ?? []].map((m) => `${m[1]} (${m[2]} taps) ${m[3]} ms`);
+	const ahead = (r.gui.log?.match(/kwnn gui: ahead /g) ?? []).length;
+	if (steps.length) console.log(`   steps of sigma, input to blur: ${steps.join(", ")}; ${ahead} graphs built ahead`);
 	if (rates.length) console.log(`   drifting: ${mid(rates.map((x) => x[1])).toFixed(1)} blurs a second (the median of ${rates.length} counts), at best ${Math.max(...rates.map((x) => x[1])).toFixed(1)}: ${mid(rates.map((x) => x[0])).toFixed(1)} ms each`);
 	report("the window", !r.gui.error && blurs.length > 1 && rates.length > 2 && /tests passed=\d+ skipped=\d+ failed=0/.test(r.gui.log) && /cpu ms=[\d.]+ worst=[01]$/m.test(r.gui.log) && /quit after/.test(r.gui.log),
 		blurs.length ? `${total} blurs; one alone ${Math.min(...blurs).toFixed(1)} ms at best${keep ? `; pictures in ${out}` : ""}` : "");

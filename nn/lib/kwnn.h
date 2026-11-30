@@ -176,6 +176,26 @@ int kwnn_compute(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin, cons
  * becomes readable when a job is done; kwnn_done() says which.
  */
 int kwnn_compute_async(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin, const struct kwnn_io *outputs, unsigned nout);
+
+/*
+ * Several inferences in one job, of graphs of one context (each graph at
+ * most once): all are dispatched before any is waited for, and the job is
+ * done when every one has its outputs. A browser may compute graphs at
+ * the same time where it computes one graph's operations in turn
+ * (Chromium's does, a graph a thread), so work cut into parts, a graph
+ * for each, can take less time than in one graph.
+ */
+struct kwnn_run {
+	kwnn_graph *graph;
+	const struct kwnn_io *inputs;
+	unsigned nin;
+	const struct kwnn_io *outputs;
+	unsigned nout;
+};
+int kwnn_compute_all(const struct kwnn_run *runs, unsigned n);
+/* The same, not waited for, as kwnn_compute_async(). */
+int kwnn_compute_all_async(const struct kwnn_run *runs, unsigned n);
+
 /* The next finished job (and its event consumed), 0 if none is, or a negative errno. Does not wait. */
 int kwnn_done(kwnn *nn);
 /* Wait for a job at most @timeout_ms (< 0: for ever), and end it. -ETIMEDOUT if it is not done. */

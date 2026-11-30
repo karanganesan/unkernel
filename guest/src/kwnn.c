@@ -27,7 +27,7 @@
  *                               same one in C on the guest's CPU, on CPU
  *                               CPU alone where one is named; all
  *                               three, or the ones named
- *   kwnn blur [-s SIGMA] [-c] [-p WAY] [-v] IN.ppm OUT.ppm
+ *   kwnn blur [-s SIGMA] [-c] [-p WAY] [-b BANDS] [-v] IN.ppm OUT.ppm
  *                               a Gaussian blur of a picture (binary PPM)
  *                               as a WebNN graph; -c also runs it in C on
  *                               the guest's CPU and compares. IN may be
@@ -36,7 +36,11 @@
  *                               this device, found by trying the ways on
  *                               a small picture (-v says what each took);
  *                               -p builds one of them: plain, sliced,
- *                               folded, sliced+split, folded+split
+ *                               folded, sliced+split, folded+split. And
+ *                               the picture is cut into as many bands of
+ *                               rows, a graph each, computed together, as
+ *                               are fastest here, found by trying on the
+ *                               picture (-v); -b says how many, 1 to 8
  *                               (kwnn-tool.h)
  *
  *   kwnn devices [-s SIGMA] [WxH]
@@ -44,7 +48,8 @@
  *                               browser makes a context for it, what it
  *                               says the context runs on, and what a blur
  *                               takes there (640x480, sigma 4 unless
- *                               given), built the fastest way for it
+ *                               given), built the fastest way for it,
+ *                               in as many bands as are fastest there
  *
  *   kwnn gui [...]              a window with the blur, the tests and the
  *                               device's description (kwnn-gui.c; in kwbox,
@@ -430,6 +435,49 @@ static void test_async(kwnn *nn)
 	kwnn_graph_free(g);
 }
 
+static void test_together(kwnn *nn)
+{
+	if (!has(nn, "add", NULL) || !has(nn, "mul", NULL))
+		return;
+	// Three graphs in one job, each with its part of one array: all dispatched, then the job is done.
+	enum { GRAPHS = 3 };
+	unsigned shape[] = { 2 };
+	float x[2 * GRAPHS], y[2 * GRAPHS];
+	kwnn_graph *g[GRAPHS] = { NULL };
+	struct kwnn_io ins[GRAPHS], outs[GRAPHS];
+	struct kwnn_run runs[GRAPHS];
+	int ok = 1, job;
+
+	for (int i = 0; i < GRAPHS; i++) {
+		kwnn_builder *b = kwnn_builder_new(nn);
+		kwnn_operand in = kwnn_input(b, "x", "float32", shape, 1);
+
+		g[i] = build1(b, kwnn_call(b, i ? "mul" : "add", "[%o, %o]", in, i ? kwnn_scalar(b, "float32", i + 2) : in));
+		ok = ok && g[i];
+		x[2 * i] = i + 1, x[2 * i + 1] = -i - 1;
+		ins[i] = (struct kwnn_io){ "x", &x[2 * i], 2 * sizeof(float) }, outs[i] = (struct kwnn_io){ "y", &y[2 * i], 2 * sizeof(float) };
+		runs[i] = (struct kwnn_run){ g[i], &ins[i], 1, &outs[i], 1 };
+	}
+	ok = ok && !kwnn_compute_all(runs, GRAPHS);
+	for (int i = 0; ok && i < GRAPHS; i++)
+		ok = y[2 * i] == (i ? i + 2 : 2) * (i + 1) && y[2 * i + 1] == -y[2 * i];
+	// The same not waited for, the other way round.
+	memset(y, 0, sizeof(y));
+	for (int i = 0; i < GRAPHS / 2; i++) {
+		struct kwnn_run r = runs[i];
+		runs[i] = runs[GRAPHS - 1 - i], runs[GRAPHS - 1 - i] = r;
+	}
+	job = ok ? kwnn_compute_all_async(runs, GRAPHS) : 0;
+	ok = ok && job > 0 && !kwnn_wait(nn, job, 5000);
+	while (kwnn_done(nn) > 0)
+		;	/* (its event) */
+	for (int i = 0; ok && i < GRAPHS; i++)
+		ok = y[2 * i] == (i ? i + 2 : 2) * (i + 1) && y[2 * i + 1] == -y[2 * i];
+	result("graphs together: three in one job, waited for and not", ok, ok ? "" : kwnn_error(nn));
+	for (int i = 0; i < GRAPHS; i++)
+		kwnn_graph_free(g[i]);
+}
+
 static void test_refusals(kwnn *nn)
 {
 	// A name that is no operation, and arguments the browser refuses, each in its own words.
@@ -470,6 +518,7 @@ int kwnn_run_tests(kwnn *nn, kwnn_test_hook *hook, void *arg)
 	test_constants(nn);
 	test_tensors(nn);
 	test_async(nn);
+	test_together(nn);
 	test_refusals(nn);
 	test_hook = NULL;
 	return failures;
@@ -491,13 +540,15 @@ static int test_main(void)
 static int blur_main(int argc, char **argv)
 {
 	double sigma = 4;
-	int cpu = 0, verbose = 0, w = 0, h = 0, k, arg = 1;
+	int cpu = 0, verbose = 0, w = 0, h = 0, k, arg = 1, bands = 0;
 	const struct blur_plan *way = NULL;
 	struct blur_tuning tuning = { 0 };
 
 	for (; arg < argc && argv[arg][0] == '-' && argv[arg][1]; arg++) {
 		if (!strcmp(argv[arg], "-s") && arg + 1 < argc)
 			sigma = atof(argv[++arg]);
+		else if (!strcmp(argv[arg], "-b") && arg + 1 < argc && atoi(argv[arg + 1]) >= 1 && atoi(argv[arg + 1]) <= BLUR_BANDS)
+			bands = atoi(argv[++arg]);
 		else if (!strcmp(argv[arg], "-c"))
 			cpu = 1;
 		else if (!strcmp(argv[arg], "-v"))
@@ -535,8 +586,14 @@ static int blur_main(int argc, char **argv)
 	free(src);
 	src = pic;
 	t0 = now_ms();
-	if (blur_graph(nn, &bl, w, h, g, k, &tuning, way))
+	if (blur_graph(nn, &bl, w, h, g, k, &tuning, way, bands))
 		return 1;
+	double built = now_ms() - t0 - tuning.ms;
+	// How many bands, unless -b said: each count built and timed on memory like the picture's.
+	while (!bands && blur_bands_step(nn, &bl, &tuning, w, h, g, k))
+		;
+	if (tuning.bands_built[k > BLUR_CHUNK])
+		built = tuning.bands_built[k > BLUR_CHUNK];
 	if (!bl.bytes_in)
 		fin = kwnn_alloc(nn, n * sizeof(float));
 	if (!bl.bytes_out)
@@ -545,7 +602,6 @@ static int blur_main(int argc, char **argv)
 		fprintf(stderr, "kwnn: %s\n", kwnn_error(nn));
 		return 1;
 	}
-	double built = now_ms() - t0 - tuning.ms;
 	t0 = now_ms();
 	if (blur_run(&bl, src, dst, w, h, fin, fout)) {
 		fprintf(stderr, "kwnn: %s\n", kwnn_error(nn));
@@ -561,9 +617,16 @@ static int blur_main(int argc, char **argv)
 		double t = now_ms() - t0;
 		best = t < best ? t : best;
 	}
-	printf("%dx%d, sigma %g (%d taps), graph %s, padding %s, %s in, %s out, on %s\n", w, h, sigma, k, blur_plan_name(&bl.plan), bl.padding,
+	char cut[32] = "";
+	double browser = 0;
+
+	if (bl.bands > 1)
+		snprintf(cut, sizeof(cut), " in %d bands", bl.bands);
+	for (int i = 0; i < bl.bands; i++)
+		browser += kwnn_graph_build_ms(bl.graphs[i]);
+	printf("%dx%d, sigma %g (%d taps), graph %s%s, padding %s, %s in, %s out, on %s\n", w, h, sigma, k, blur_plan_name(&bl.plan), cut, bl.padding,
 	       bl.bytes_in ? "bytes" : "float32", bl.bytes_out ? "bytes" : "float32",
-	       *kwnn_graph_devices(bl.graph) ? kwnn_graph_devices(bl.graph) : "the host's choice");
+	       *kwnn_graph_devices(bl.graphs[0]) ? kwnn_graph_devices(bl.graphs[0]) : "the host's choice");
 	if (tuning.ntried && (verbose || tuning.ntried > 1)) {
 		printf("tuned         in %.1f ms on a %dx%d picture:", tuning.ms, tuning.probe_w, tuning.probe_h);
 		for (unsigned i = 0; i < tuning.ntried; i++) {
@@ -574,8 +637,16 @@ static int blur_main(int argc, char **argv)
 		}
 		printf("\n");
 	}
-	printf("accelerator   build %.1f ms (%.1f ms in the browser), first run %.1f ms, then %.1f ms\n", built,
-	       kwnn_graph_build_ms(bl.graph), first, best);
+	if (!bands && (verbose || bl.bands > 1)) {
+		const double *ms = tuning.bands_ms[k > BLUR_CHUNK];
+
+		printf("bands         in %.1f ms on the picture:", tuning.bands_took[k > BLUR_CHUNK]);
+		for (unsigned i = 0, said = 0; i < BLUR_BAND_COUNTS; i++)
+			if (ms[i] >= 0)
+				printf("%s %d %.1f ms", said++ ? "," : "", blur_band_counts[i], ms[i]);
+		printf("\n");
+	}
+	printf("accelerator   build %.1f ms (%.1f ms in the browser), first run %.1f ms, then %.1f ms\n", built, browser, first, best);
 	if (cpu) {
 		int worst = 0;
 		t0 = now_ms();
@@ -595,7 +666,8 @@ static int blur_main(int argc, char **argv)
 	}
 	if (write_ppm(argv[arg + 1], dst, w, h))
 		return 1;
-	kwnn_graph_free(bl.graph);
+	blur_free(&bl);
+	blur_tuning_reset(nn, &tuning);
 	kwnn_close(nn);
 	return 0;
 }
@@ -628,7 +700,7 @@ static int devices_main(int argc, char **argv)
 	uint8_t *pic = test_picture(w, h);
 
 	printf("kwnn devices: a %dx%d blur, sigma %g (%d taps), on each kind of device the browser is asked for\n", w, h, sigma, k);
-	printf("%-9s %-12s %-12s %-14s %10s  %s\n", "asked", "accelerated", "ran on", "graph", "a blur", "built in");
+	printf("%-9s %-12s %-12s %-14s %-6s %10s  %s\n", "asked", "accelerated", "ran on", "graph", "bands", "a blur", "tuned and built in");
 	for (unsigned i = 0; i < KWNN_KINDS; i++) {
 		char err[512];
 		kwnn *nn = kwnn_open(kwnn_kinds[i].options, err, sizeof(err));
@@ -649,11 +721,13 @@ static int devices_main(int argc, char **argv)
 		}
 		memcpy(src, pic, n);
 		t0 = now_ms();
-		if (blur_graph(nn, &bl, w, h, g, k, &tuning, NULL)) {
+		if (blur_graph(nn, &bl, w, h, g, k, &tuning, NULL, 0)) {
 			printf("%-9s the blur cannot be built: %s\n", kwnn_kinds[i].name, kwnn_error(nn));
 			kwnn_close(nn);
 			continue;
 		}
+		while (blur_bands_step(nn, &bl, &tuning, w, h, g, k))
+			;
 		double built = now_ms() - t0;
 		for (int run = 0; run < 8; run++) {
 			t0 = now_ms();
@@ -667,11 +741,12 @@ static int devices_main(int argc, char **argv)
 		if (best < 0)
 			printf("%-9s the blur fails: %s\n", kwnn_kinds[i].name, kwnn_error(nn));
 		else
-			printf("%-9s %-12s %-12s %-14s %7.1f ms  %.0f ms\n", kwnn_kinds[i].name,
+			printf("%-9s %-12s %-12s %-14s %-6d %7.1f ms  %.0f ms\n", kwnn_kinds[i].name,
 			       kwnn_accelerated(nn) < 0 ? "not said" : kwnn_accelerated(nn) ? "yes" : "no",
-			       *kwnn_graph_devices(bl.graph) ? kwnn_graph_devices(bl.graph) : "not said", blur_plan_name(&bl.plan), best, built);
+			       *kwnn_graph_devices(bl.graphs[0]) ? kwnn_graph_devices(bl.graphs[0]) : "not said", blur_plan_name(&bl.plan), bl.bands, best, built);
 		made += best >= 0;
-		free(fin), free(fout), free(tuning.caps);
+		free(fin), free(fout);
+		blur_tuning_reset(nn, &tuning);
 		kwnn_close(nn);
 	}
 	free(pic), free(g);
@@ -903,6 +978,6 @@ int main(int argc, char **argv)
 #endif
 	if (r == 2)
 		fprintf(stderr, "usage: kwnn [-d default|cpu|gpu|npu | -o JSON] [info [-v | --limits] | test | bench [-n RUNS] [-c CPU] [round] [data] [conv] | "
-				"blur [-s SIGMA] [-c] [-p WAY] [-v] IN.ppm|test:WxH OUT.ppm | devices [-s SIGMA] [WxH] | gui [--log] [--size WxH] [PICTURE.ppm]]\n");
+				"blur [-s SIGMA] [-c] [-p WAY] [-b BANDS] [-v] IN.ppm|test:WxH OUT.ppm | devices [-s SIGMA] [WxH] | gui [--log] [--size WxH] [PICTURE.ppm]]\n");
 	return r;
 }

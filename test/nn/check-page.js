@@ -45,81 +45,87 @@ function testPicture(w, h) {
 }
 
 /**
- * The blur's graph on this thread's navigator.ml, built the way the guest's tool built it (`way`: the name its
+ * The blur on this thread's navigator.ml, built the way the guest's tool built it, in as many bands (`way`: the name its
  * first line gives, guest/src/kwnn-tool.h blur_way()): build and run times.
  */
-async function directBlur(options, way) {
+async function directBlur(options, way, bands) {
 	const r = Math.ceil(3 * sigma), k = 2 * r + 1, g = new Float32Array(k);
 	let sum = 0;
 	for (let i = 0; i < k; i++) sum += g[i] = Math.exp(-((i - r) ** 2) / (2 * sigma * sigma));
 	for (let i = 0; i < k; i++) g[i] /= sum;
 	const plan = { reflect: way !== "plain", fold: way.startsWith("folded"), chunk: way.endsWith("+split") ? 25 : 0 };
 	const ctx = await navigator.ml.createContext(options ?? undefined);
-	const b = new MLGraphBuilder(ctx);
 	const f32 = (shape) => ({ dataType: "float32", shape });
 	const swap = { permutation: [0, 2, 1, 3] };
-	// r mirrored elements before and after along an axis, by slices
-	const reflect = (y, axis, dims) => {
-		const start = [0, 0, 0, 0], size = dims.slice();
-		start[axis] = 1, size[axis] = r;
-		const lo = b.reverse(b.slice(y, start, size), { axes: [axis] });
-		start[axis] = dims[axis] - 1 - r;
-		const hi = b.reverse(b.slice(y, start, size), { axes: [axis] });
-		dims[axis] += 2 * r;
-		return b.concat([lo, y, hi], axis);
-	};
-	// a depthwise convolution along an axis, in pieces of at most `chunk` taps
-	const conv = (y, axis, dims) => {
-		const c = dims[3], n = dims[axis] - (k - 1), step = plan.chunk && plan.chunk < k ? plan.chunk : k;
-		let out;
-		for (let at = 0; at < k; at += step) {
-			const len = Math.min(step, k - at), filter = new Float32Array(c * len);
-			for (let i = 0; i < c; i++) filter.set(g.subarray(at, at + len), i * len);
-			const start = [0, 0, 0, 0], size = dims.slice();
-			start[axis] = at, size[axis] = n + len - 1;
-			const part = step < k ? b.slice(y, start, size) : y;
-			const o = b.conv2d(part, b.constant(f32([c, axis === 1 ? len : 1, axis === 2 ? len : 1, 1]), filter), { inputLayout: "nhwc", filterLayout: "ohwi", groups: c });
-			out = out ? b.add(out, o) : o;
+	const src = testPicture(W, H), dst = new Uint8Array(src.length);
+	// Rows [y0, y1) of the blur: a graph that takes them with up to r rows of the picture above and below.
+	const band = async (y0, y1) => {
+		const above = Math.min(r, y0), below = Math.min(r, H - y1), rows = y1 - y0 + above + below;
+		const b = new MLGraphBuilder(ctx);
+		// mirrored elements before and after along an axis, by slices
+		const reflect = (y, axis, dims, before, after) => {
+			const parts = [], start = [0, 0, 0, 0], size = dims.slice();
+			if (before) start[axis] = 1, size[axis] = before, parts.push(b.reverse(b.slice(y, start, size), { axes: [axis] }));
+			parts.push(y);
+			if (after) start[axis] = dims[axis] - 1 - after, size[axis] = after, parts.push(b.reverse(b.slice(y, start, size), { axes: [axis] }));
+			dims[axis] += before + after;
+			return parts.length > 1 ? b.concat(parts, axis) : y;
+		};
+		// a depthwise convolution along an axis, in pieces of at most `chunk` taps
+		const conv = (y, axis, dims) => {
+			const c = dims[3], n = dims[axis] - (k - 1), step = plan.chunk && plan.chunk < k ? plan.chunk : k;
+			let out;
+			for (let at = 0; at < k; at += step) {
+				const len = Math.min(step, k - at), filter = new Float32Array(c * len);
+				for (let i = 0; i < c; i++) filter.set(g.subarray(at, at + len), i * len);
+				const start = [0, 0, 0, 0], size = dims.slice();
+				start[axis] = at, size[axis] = n + len - 1;
+				const part = step < k ? b.slice(y, start, size) : y;
+				const o = b.conv2d(part, b.constant(f32([c, axis === 1 ? len : 1, axis === 2 ? len : 1, 1]), filter), { inputLayout: "nhwc", filterLayout: "ohwi", groups: c });
+				out = out ? b.add(out, o) : o;
+			}
+			dims[axis] = n;
+			return out;
+		};
+		const dims = [1, rows, W, 4];
+		let y = b.input("image", { dataType: "uint8", shape: [1, rows, W, 4] });
+		if (plan.reflect) y = b.cast(reflect(reflect(y, 2, dims, r, r), 1, dims, r - above, r - below), "float32");
+		else {
+			y = b.pad(b.cast(y, "float32"), [0, r - above, r, 0], [0, r - below, r, 0], { mode: "reflection" });
+			dims[1] += 2 * r - above - below, dims[2] += 2 * r;
 		}
-		dims[axis] = n;
-		return out;
+		if (plan.fold) {
+			let shape = [1, dims[2], 1, dims[1] * 4];
+			y = conv(b.reshape(b.transpose(y, swap), shape), 1, shape);
+			dims[2] = shape[1];
+			y = b.transpose(b.reshape(y, [1, dims[2], dims[1], 4]), swap);
+			shape = [1, dims[1], 1, dims[2] * 4];
+			y = conv(b.reshape(y, shape), 1, shape);
+			y = b.reshape(y, [1, y1 - y0, W, 4]);
+		} else {
+			y = conv(conv(y, 2, dims), 1, dims);
+		}
+		if (plan.reflect) y = b.quantizeLinear(y, b.constant(f32([1, 1, 1, 1]), new Float32Array([1])), b.constant({ dataType: "uint8", shape: [1, 1, 1, 1] }, new Uint8Array([0])));
+		else y = b.cast(b.roundEven(b.clamp(y, { minValue: 0, maxValue: 255 })), "uint8");
+		const graph = await b.build({ blurred: y });
+		const tin = await ctx.createTensor({ dataType: "uint8", shape: [1, rows, W, 4], writable: true });
+		const tout = await ctx.createTensor({ dataType: "uint8", shape: [1, y1 - y0, W, 4], readable: true });
+		const from = src.subarray((y0 - above) * W * 4, (y1 + below) * W * 4), to = dst.subarray(y0 * W * 4, y1 * W * 4);
+		return { graph, run: () => (ctx.writeTensor(tin, from), ctx.dispatch(graph, { image: tin }, { blurred: tout }), ctx.readTensor(tout, to)) };
 	};
 	let t = performance.now();
-	const dims = [1, H, W, 4];
-	let y = b.input("image", { dataType: "uint8", shape: [1, H, W, 4] });
-	if (plan.reflect) y = b.cast(reflect(reflect(y, 2, dims), 1, dims), "float32");
-	else {
-		y = b.pad(b.cast(y, "float32"), [0, r, r, 0], [0, r, r, 0], { mode: "reflection" });
-		dims[1] += 2 * r, dims[2] += 2 * r;
-	}
-	if (plan.fold) {
-		let shape = [1, dims[2], 1, dims[1] * 4];
-		y = conv(b.reshape(b.transpose(y, swap), shape), 1, shape);
-		dims[2] = shape[1];
-		y = b.transpose(b.reshape(y, [1, dims[2], dims[1], 4]), swap);
-		shape = [1, dims[1], 1, dims[2] * 4];
-		y = conv(b.reshape(y, shape), 1, shape);
-		y = b.reshape(y, [1, H, W, 4]);
-	} else {
-		y = conv(conv(y, 2, dims), 1, dims);
-	}
-	if (plan.reflect) y = b.quantizeLinear(y, b.constant(f32([1, 1, 1, 1]), new Float32Array([1])), b.constant({ dataType: "uint8", shape: [1, 1, 1, 1] }, new Uint8Array([0])));
-	else y = b.cast(b.roundEven(b.clamp(y, { minValue: 0, maxValue: 255 })), "uint8");
-	const graph = await b.build({ blurred: y });
+	const parts = [];
+	for (let i = 0; i < bands; i++) parts.push(await band(Math.floor(i * H / bands), Math.floor((i + 1) * H / bands)));
 	const buildMs = performance.now() - t;
-	const tin = await ctx.createTensor({ dataType: "uint8", shape: [1, H, W, 4], writable: true });
-	const tout = await ctx.createTensor({ dataType: "uint8", shape: [1, H, W, 4], readable: true });
-	const src = testPicture(W, H), dst = new Uint8Array(src.length);
 	const times = [];
 	for (let i = 0; i < 7; i++) {
 		t = performance.now();
-		ctx.writeTensor(tin, src);
-		ctx.dispatch(graph, { image: tin }, { blurred: tout });
-		await ctx.readTensor(tout, dst);
+		await Promise.all(parts.map((p) => p.run()));
 		times.push(performance.now() - t);
 	}
+	const devices = parts[0].graph.devices ? [...parts[0].graph.devices] : null;
 	ctx.destroy();
-	return { way, buildMs, firstMs: times[0], bestMs: Math.min(...times.slice(1)), devices: graph.devices ? [...graph.devices] : null };
+	return { way, bands, buildMs, firstMs: times[0], bestMs: Math.min(...times.slice(1)), devices };
 }
 
 /** The tool's window on the display: what it logged, and a PNG of the blur page before and after the blur in C. */
@@ -145,8 +151,23 @@ async function window_(vm, [w, h]) {
 	};
 	const key = (code) => (vm.evdev.key(code, true), vm.evdev.key(code, false));
 	await until(/kwnn gui: blur [^\n]*\n/);
-	// A few more blurs, so that the time shown is not the first one's.
-	key(106), await until(/sigma=4\.5/), key(105), await until(/sigma=4\.5[^]*sigma=4\.0/);
+	// Steps of the slider, after a moment in which the window builds the neighbouring graphs ahead (where a blur
+	// is quick): each blur line says how long its step took. Then back, so that the time shown is not a first run's.
+	await new Promise((r) => setTimeout(r, 2500));
+	key(106), await until(/blur sigma=4\.5/), key(106), await until(/blur sigma=5\.0/);
+	// A press far along the slider (its box is in the log): a kernel that was not built ahead.
+	const [sx, sy, sw, sh] = /kwnn gui: slider (\d+) (\d+) (\d+) (\d+)/.exec(out).slice(1).map(Number);
+	// (the display may not be the size asked for)
+	const [dw, dh] = /kwnn gui: ready (\d+)x(\d+)/.exec(out).slice(1).map(Number);
+	const press = async (sigma, re) => {
+		vm.evdev.moveTo((sx + sw * (sigma - 0.5) / 11.5) / dw, (sy + sh / 2) / dh);
+		vm.evdev.tabletButton(0x110, true);
+		await until(re);
+		vm.evdev.tabletButton(0x110, false);
+	};
+	await press(9.5, /blur sigma=9\.5/);
+	await new Promise((r) => setTimeout(r, 300));
+	await press(4, /blur sigma=9\.5[^]*blur sigma=4\.0/);
 	await shot("gui-blur");
 	key(46); // C: the same blur in C
 	await until(/kwnn gui: cpu ms=/, 300000);
@@ -161,7 +182,7 @@ async function window_(vm, [w, h]) {
 	await shot("gui-info");
 	key(1);
 	await p.ended;
-	return { log: out, size: `${w}x${h}` };
+	return { log: out, size: `${dw}x${dh}` };
 }
 
 async function main() {
@@ -206,7 +227,8 @@ async function main() {
 	if (gui) result.gui = await window_(vm, gui).catch((e) => ({ error: String(e?.message || e) }));
 	if (q.has("direct") && result.ml) {
 		try {
-			result.direct = await directBlur(options, /, graph ([a-z+]+),/.exec(result.steps?.blur?.stdout ?? "")?.[1] ?? "plain");
+			const built = /, graph ([a-z+]+)(?: in (\d) bands)?,/.exec(result.steps?.blur?.stdout ?? "");
+			result.direct = await directBlur(options, built?.[1] ?? "plain", Number(built?.[2] ?? 1));
 			log(`direct: ${JSON.stringify(result.direct)}`);
 		} catch (e) {
 			result.direct = { error: `${e.name}: ${e.message}` };

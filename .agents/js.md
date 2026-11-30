@@ -1858,7 +1858,10 @@ parts that are easy to get wrong.
 - `FakeMl` (`nn-fake.ts`, `nn: { fake: true }`, the CLI's `--nn`): 47
   operations in JavaScript with WebNN's shapes and errors, for tests and
   for Node, which has no WebNN; made on the kernel's thread, so it works
-  in worker mode. `pnpm test:nn` (testing.md).
+  in worker mode. It computes at `dispatch()`, one thing at a time;
+  `readMsPerMegabyte` makes a read take time by its size, each read by
+  itself, which is a host that computes graphs beside each other as far
+  as a guest program can tell. `pnpm test:nn` (testing.md).
 
 ## virtio and virtio-gpu (`js/core/virtio.ts`, `virtio-gpu.ts`)
 

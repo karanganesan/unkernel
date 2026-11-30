@@ -307,7 +307,7 @@ browser's WebNN, CPU backend; inline unless said). One run each, with
 ranges where several were made: this host's timings vary by 10 to 20%
 from run to run, so differences of a few percent mean nothing.
 
-- `kwbox nn test` passes all 11 checks on Chromium's 95 operations,
+- `kwbox nn test` passes all 12 checks on Chromium's 95 operations,
   inline, in worker mode (the kernel worker's `navigator.ml`) and on 2
   CPUs. Without the feature the guest has no node, `dmesg` says `kwnn: no
   accelerator: Error: no navigator.ml on this thread`, and `kwbox nn
@@ -317,17 +317,19 @@ from run to run, so differences of a few percent mean nothing.
   (151 M multiply-adds) takes 3.4 to 3.8 s in C in the guest, 0.04 G
   multiply-adds a second. On the accelerator it takes 6.4 to 9.7 ms:
   350 to 570 times as fast. The blur, bytes in and out, built the way
-  the tool's tuning picks here (folded+split: The demo), in ms:
+  the tool's tuning picks here (folded+split in 2 or 3 bands: The demo),
+  in ms:
 
-  | picture | C on the guest's CPU | accelerator | the same graph on the page's own WebNN | the plain graph on the page's own |
-  | --- | --- | --- | --- | --- |
-  | 640x480, sigma 4 (25 taps) | 407-450 | 8.1-9.5 | 8.5 | 26-31 |
-  | 640x480, sigma 8 (49 taps) | 616-630 | 13.5-15.7 | 13.7 | 112-116 |
-  | 1920x1080, sigma 4 | 2417 | 60.8-61.1 | 57.7 | 165-183 |
-  | 500x400, sigma 4 | 300-320 | 5.2 | 4.8 | 17 |
+  | picture | C on the guest's CPU | accelerator | the same graphs on the page's own WebNN | the same way in one band | the plain graph |
+  | --- | --- | --- | --- | --- | --- |
+  | 640x480, sigma 4 (25 taps) | 422-450 | 5.5-7.0 | 5.8-6.3 | 7.3-9.5 | 26.6 |
+  | 640x480, sigma 8 (49 taps) | 607-630 | 8.8-9.6 | 10.1 | 13.5-14.5 | 115.8 |
+  | 1920x1080, sigma 4 | 2417-2642 | 33.8-37.4 | 38.8 | 53.5-61.8 | 194 |
+  | 1920x1080, sigma 8 | 4285 | 60.6 | 55.8 | 103-115 | 817 |
+  | 604x400, sigma 4 | 358-367 | 4.4-4.9 | 4.7 | 6.1-6.4 | 25.4 |
 
   The results equal C's to within 1 of 255 (byte for byte where the
-  kernel is not cut).
+  kernel is not cut), in any number of bands.
 - **Where a blur's time went** (the plain graph, 640x480, sigma 4, 26.5
   ms, each part measured by a graph without it, `--direct`'s way): the
   data in and out 2.2 ms, the two casts 2.7, clamp and roundEven 1.4,
@@ -337,11 +339,31 @@ from run to run, so differences of a few percent mean nothing.
   the pixels across as channels 3.6. A depthwise kernel longer than 25
   taps falls off XNNPACK's single pass: 49 taps took 4 times 25's time,
   and two convolutions of 25 and 24 taps, summed, take twice.
+- **Graphs beside each other.** Chromium computes each graph of a
+  context on a thread of its own, and a graph's operations in turn (on
+  2 threads). Two 604x400 blurs dispatched at once on two graphs took
+  4.0 ms each, 7.6 one after the other (4 vCPUs). So the picture cut
+  into bands of rows, a graph each, all dispatched before any is waited
+  for, is done sooner, with the same bytes (`test/nn/check.mjs --direct`
+  builds the same on the page; 604x400 at sigma 4 on the page, ms):
+
+  | bands | one blur at a time | one alone, 0.2 s after the last | two in flight, each |
+  | --- | --- | --- | --- |
+  | 1 | 6.5 | 9.0 | 5.4 |
+  | 2 | 5.2 | 6.3 | 4.2 |
+  | 3 | 4.7 | 6.0 | 3.7 |
+  | 4 | 5.1 | 6.5 | 3.9 |
+
+  At 1920x1080 it was 64.7, 46.2, 38.6 and 38.5 ms for 1 to 4 bands; at
+  256x256 2.5, 1.5 and 1.7 for 1 to 3. The count that is fastest
+  depends on the picture, the kernel and the cores, so the tool finds
+  it by trying (The demo). A context's `powerPreference` or
+  `deviceType` made no difference to any of it here.
 - **What the guest's path costs.** Nothing that this host can show on a
   blur waited for (the differences above are inside its noise), and
-  nothing on blurs in a row: the window, with two in flight, makes 172
-  a second of a 524x400 picture (5.8 ms each, at best 198), which is
-  the graph's own time on the page (The demo).
+  nothing on blurs in a row: the window, with two in flight, makes 258
+  to 266 a second of a 604x400 picture (3.8 ms each, at best 302),
+  which is the graphs' own time on the page (The demo).
   Data through an `identity` graph and back, in ms (`kwbox nn bench
   data`, best median of two passes):
 
@@ -384,9 +406,14 @@ from run to run, so differences of a few percent mean nothing.
   KB filter into freshly mapped memory, 0.5 ms into memory written
   before), so the tool keeps one room for its filters; and software
   floats do (20 ms for a 256x256 picture made with `sqrt` and `fmod`),
-  so the tuning's picture is made with integers. A 640x480 blur's graph
-  is built in 25 to 28 ms, 13 to 15 of them the browser's `build()`
-  (40 to 54 before these).
+  so the tuning's picture is made with integers. And `printf()` does: 6
+  to 16 us for one number, where a builder call made eleven of them, 80
+  to 128 us a call; the library writes its numbers itself and copies
+  what lies between them in runs, 23 to 26 us a call, and the tool
+  fills a filter by doubling. A 640x480 blur's graph is built in 20
+  ms, 14 to 17 of them the browser's `build()`, and its two bands' in
+  20 to 23 with 16 to 20 (one graph took 25 to 28 ms before the library
+  wrote its numbers, 40 to 54 before the kept room).
 - A buffer of the program's own memory was 2 to 26 runs of pages for 16
   MiB, one of the device's 1 (kernel/devices.md, kwnn).
 - **Beside a busy guest.** WebNN's promises resolve on the kernel's
@@ -590,7 +617,12 @@ sources.debian.org, pkgs.alpinelinux.org.
   sent at once as a buffer). `kwnn_alloc()` gives memory of the device (a
   buffer object, mapped): any range of it passed to `kwnn_compute()` or
   a tensor write or read goes by handle, in place. Other memory works
-  everywhere too, pinned for each job. `KWNN_OPTIONS` (JSON) gives the context
+  everywhere too, pinned for each job. `kwnn_compute_all()` puts
+  several graphs' inferences in one job (and `_async` does not wait):
+  all are dispatched before any is waited for, so a browser that
+  computes graphs beside each other does. It writes the numbers of its
+  messages itself (Measured through the guest, The library on the
+  guest's CPU). `KWNN_OPTIONS` (JSON) gives the context
   options of a program that passes none, so a user steers an unmodified
   one; `KWNN_DEVICE` names the node; `KWNN_DEBUG=1` logs every job.
   `kwbox` links it statically; other programs get `libkwnn.so.1` (In the
@@ -603,12 +635,14 @@ sources.debian.org, pkgs.alpinelinux.org.
   data types with their sizes; `-v` every operation, `--limits` the
   limits as JSON: what `vainfo` and `vulkaninfo --summary` are for their
   devices), `test` (small graphs of each kind checked against C:
-  operations by name, constants, tensors, jobs not waited for, what the
-  browser refuses; operations the context lacks are skipped), `bench` (a
+  operations by name, constants, tensors, jobs not waited for, graphs
+  together in one job, what the browser refuses; operations the context
+  lacks are skipped), `bench` (a
   job's round trip and data in and out, each in the program's memory
   and in the device's, and a convolution against the same in C on the
   guest's CPU; `-c CPU` runs it on one CPU), `blur` (`-c` compares with C, `-v` says what the tuning
-  tried, `-p WAY` builds the graph one way), `devices` (the blur on each
+  tried, `-p WAY` builds the graph one way, `-b BANDS` in so many
+  bands), `devices` (the blur on each
   kind of device the browser is asked for, with what it says it gave)
   and `gui`, a window (The demo). Each exits 3 with one line where there
   is no accelerator, but the window, which then blurs in C.
@@ -636,9 +670,10 @@ sources.debian.org, pkgs.alpinelinux.org.
   and the CLI's `--nn`, as `usb-fake.ts` is for kwusb), made on the
   kernel's thread, so it works in worker mode, where `ml` cannot cross;
   its own options make it a narrower host (operations it lacks, the only
-  data types it takes, the layout it prefers) or one with kinds of
-  device (`devices`, `refuseKinds`), for tests of what guest programs do
-  there.
+  data types it takes, the layout it prefers), one with kinds of
+  device (`devices`, `refuseKinds`) or one that takes time by a graph's
+  size and computes graphs beside each other (`readMsPerMegabyte`), for
+  tests of what guest programs do there.
   Without the option `wasm_driver_nn_init` answers -ENODEV; with it and
   without `ml` or `navigator.ml` the probe fails and says so.
   `vm.nn.status` (probing, attached, or absent and why), `ready`,
@@ -773,6 +808,24 @@ its `pad` being the cheap part. What a GPU or an NPU prefers is not
 known here, which is why nothing is assumed: a way a context refuses is
 skipped, and one that is slower there is not picked.
 
+And the picture can be cut into bands of rows, a graph for each: a
+band's graph takes its rows with the rows above and below that the
+kernel reaches (the picture's own; what the picture does not have is
+mirrored, as at its sides) and gives its rows blurred, straight into
+their place in the result. One job carries them all
+(`kwnn_compute_all()`: every graph is dispatched before any is waited
+for). A browser that computes graphs beside each other is done sooner
+(Chromium on a CPU with cores to spare: Measured through the guest); one
+that does not is not, so this is measured too: `blur_bands_step()` times
+the blur as it is built, in one band, then builds and times 2, 3, 4, 6
+and 8, and a count takes the last one's place where it is faster by a
+tenth; the first that is not ends the search (once for short kernels
+and once for long ones on a picture's size; bands at least as tall as
+the kernel reaches, and 16 rows; 0.13 to 0.45 s here, on memory of the
+device that the guest never touches). Here it keeps 2 or 3 at every
+size tried; on the stand-in, which computes one thing at a time, 1.
+`-v` says what each count took, `-b BANDS` builds one.
+
 The plain way in the Python binding:
 
 ```python
@@ -802,12 +855,13 @@ What shows it, all programs in the guest:
 - `kwbox nn devices`: the blur on each kind of device the browser is
   asked for, built the fastest way for each, with what the browser says
   it ran on. On this document's host (4 vCPUs, no GPU, no NPU) Chromium
-  158 makes a context for all four and runs every one on the CPU: 7.0 to
-  8.5 ms for 640x480 at sigma 4 whichever was asked (2026-11-30), so the
+  158 makes a context for all four and runs every one on the CPU: 4.1 to
+  6.8 ms for 640x480 at sigma 4 whichever was asked (2026-11-30), so the
   difference between a CPU, a GPU and an NPU is still to be measured
   where there are any.
-- `kwbox nn blur [-s SIGMA] [-c] [-p WAY] [-v] IN.ppm|test:WxH OUT.ppm`:
-  the blur on the accelerator, built the fastest way, the picture and
+- `kwbox nn blur [-s SIGMA] [-c] [-p WAY] [-b BANDS] [-v] IN.ppm|test:WxH
+  OUT.ppm`: the blur on the accelerator, built the fastest way in the
+  fastest number of bands, the picture and
   the result in the device's memory, and with `-c` the same blur in C on
   the guest's CPU, with both times and the largest difference between
   the two results (it fails beyond 3 of 255: float32 agrees to within
@@ -824,27 +878,54 @@ What shows it, all programs in the guest:
   tool's tests, a line each) and **Info** (the device, the data types,
   every operation). Each blur is a job not waited for, its event taken
   with `poll()` beside the input devices. Without an accelerator it says
-  so, with the reason, and blurs in C. While the picture drifts two
-  blurs are in flight (the next is sent before the last has come back:
-  WebNN runs them in the order sent, and the accelerator never waits for
-  the window's own drawing), only the pictures and the text under them
-  are drawn again, and the graphs of the last six kernels are kept, so a
-  sigma seen before needs no build. D asks the browser for the next kind
-  of device (a new context, tuned anew; the title says what was asked,
-  the status where the graph ran). It lays itself out for the
+  so, with the reason, and blurs in C. D asks the browser for the next
+  kind of device (a new context, tuned anew; the title says what was
+  asked, the status where the graph ran). It lays itself out for the
   display it finds (the page's is its Display window's size, a phone's
   included): the picture's size from the room, the text at twice the
   size from 1000 pixels of width on, and what it says under the slider
   flowed into the width, with the room for the most it says kept from
   the start, so nothing moves later (checked at 390x700, 640x480,
-  1012x633 and 1280x720). On Chromium's WebNN a 524x400 picture drifts
-  at 172 blurs a second (5.8 ms each, at best 198), and one blur waited
-  for takes 9 to 11 ms against 300 to 320 ms in C (2026-11-30, `node
-  test/nn/check.mjs --gui 1280x720`). With the plain graph, one blur in
-  flight and the whole window drawn for every one it was 54 a second;
-  the graph alone brought it to 87, where the window's drawing was the
-  limit. On the page, the launcher's tile opens it (`node
-  test/nn/page-check.mjs`, a 568x426 Display window).
+  1012x633 and 1280x720). What keeps it from costing more than the
+  blur:
+  - While the picture drifts two blurs are in flight (the next is sent
+    before the last has come back: WebNN runs them in the order sent,
+    and the accelerator never waits for the window's own drawing).
+  - The pictures are kept as the display's pixels (blue first; the blur
+    is the same in any order of the channels) and are made the size the
+    page has room for, at most 640x400, so they are shown at their size
+    and go to the display by rows, the blur from the device's memory in
+    one copy. Only what changed is drawn: the slider and the words for
+    a step, the blur's picture when it is there. Drawn a pixel at a
+    time through a column map, the two pictures took 5.2 to 5.9 ms and
+    the whole window 12 to 15, more than a blur.
+  - The graphs of twelve kernels are kept. While the window has had no
+    input for 150 ms it works by itself, a step a turn: the search for
+    the bands (the first blur is in one band, so that it is there
+    soon), then the graphs of the three sigmas on either side of the
+    current one, each run once (the first run is the slowest). A step
+    of the slider then waits for its blur alone. An input during such a
+    step waits for it (a build: 20 to 45 ms; a count of bands: up to
+    0.1 s, in the first second).
+  - A graph keeps the picture its inputs were given, so a step sends
+    none: a megabyte less into the browser.
+
+  On Chromium's WebNN (2026-11-30, `node test/nn/check.mjs --gui
+  1280x720`, a 604x400 picture) the first blur is on the display 153 to
+  171 ms after the window starts (130 of them the tuning of the ways),
+  the bands are found 0.13 to 0.19 s later, a blur alone then takes 5.2
+  to 7.0 ms against 358 to 367 ms in C, a step to a sigma next to the
+  current one 9.8 to 11.8 ms from the key to the blur on the display
+  (57 to 61 ms to one whose graphs are not built), and the picture
+  drifts at 258 to 266 blurs a second (3.8 ms each, at best 302; 221 a
+  second in worker mode, and 435 to 445 of the 444x220 and 300x340
+  pictures of smaller displays). With
+  the plain graph, one blur in flight and the whole window drawn for
+  every one it was 54 a second; the folded graph brought it to 87,
+  where the window's drawing was the limit, two in flight to 172 (of a
+  524x400 picture), drawing by rows to 190 and the bands to this. On
+  the page, the launcher's tile opens it (`node test/nn/page-check.mjs`,
+  a 568x426 Display window).
 - Planned: a GTK 4 window in Python (`nn/demo/blur.py`, PyGObject, on the
   page's Wayland desktop) with a picture or the camera (`/dev/video0`,
   kwcam), and later background blur: a segmentation model through LiteRT
@@ -899,7 +980,7 @@ check; 0 decides how much the plug-ins are worth:
 5. **Every operation against the web-platform-tests' data**: the host
    driven through the stream in headless Chromium with the WebNN
    conformance tests' inputs and tolerances, for every operation its
-   `opSupportLimits()` lists (`kwbox nn test` checks 11 kinds of graph
+   `opSupportLimits()` lists (`kwbox nn test` checks 12 kinds of graph
    against C, not each operation).
 6. **Later**, each on a measurement: quantized LiteRT models (WebNN's
    `quantizeLinear` and `dequantizeLinear` around each operation, which
@@ -967,7 +1048,15 @@ check; 0 decides how much the plug-ins are worth:
   in (as slow as `cast`, 1.4 ms: only the way out has a fast kernel);
   the transpose on the bytes instead of the floats (2.2 ms a transpose
   on uint8, next to nothing on float32); only the pass along y folded
-  (12.0 ms against 8.7 with both).
+  (12.0 ms against 8.7 with both); the folded filter, one row repeated
+  for every channel, made in the graph by `expand` from that row, to
+  send 100 bytes for 240 KB (43 ms against 7.1 at 604x400: the
+  convolution's fast kernels want a constant); a cut shorter than 25
+  taps (13: 13.5 ms, 9: 12.5 against 9.8 for a 29-tap kernel).
+- **The window's pictures stretched to fill their boxes** (nearest
+  pixels through a column map): 2.6 to 3 ms a picture on the guest's
+  CPU, as much as the blur. They are made the size of the room and
+  copied by rows.
 
 ## Open questions
 

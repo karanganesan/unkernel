@@ -92,6 +92,50 @@ static void sb_puts(struct sbuf *s, const char *text)
 	sb_put(s, text, strlen(text));
 }
 
+// @text and a whole number after it. Not by printf(): a call of it takes 6 us on the guest's CPU, which is
+// software, and a graph's messages carry hundreds of numbers.
+static void sb_putu(struct sbuf *s, const char *text, unsigned long long v)
+{
+	char digits[24];
+	unsigned i = sizeof(digits);
+
+	do
+		digits[--i] = '0' + v % 10;
+	while (v /= 10);
+	if (*text)
+		sb_puts(s, text);
+	sb_put(s, digits + i, sizeof(digits) - i);
+}
+
+static void sb_puti(struct sbuf *s, const char *text, long long v)
+{
+	if (v >= 0) {
+		sb_putu(s, text, v);
+		return;
+	}
+	sb_puts(s, text);
+	sb_putu(s, "-", -(unsigned long long)v);
+}
+
+// A short command in @cmd: @text, a number, @tail. Its length (the callers' room is enough for theirs).
+static int cmd_put(char *cmd, size_t room, const char *text, unsigned v, const char *tail)
+{
+	char digits[12];
+	unsigned i = sizeof(digits);
+	size_t n = strlen(text), t = strlen(tail);
+
+	do
+		digits[--i] = '0' + v % 10;
+	while (v /= 10);
+	if (n + sizeof(digits) - i + t + 1 > room)
+		return 0;
+	memcpy(cmd, text, n);
+	memcpy(cmd + n, digits + i, sizeof(digits) - i);
+	n += sizeof(digits) - i;
+	memcpy(cmd + n, tail, t + 1);
+	return (int)(n + t);
+}
+
 __attribute__((format(printf, 2, 3)))
 static void sb_printf(struct sbuf *s, const char *fmt, ...)
 {
@@ -120,13 +164,19 @@ static void sb_string(struct sbuf *s, const char *text)
 {
 	sb_put(s, "\"", 1);
 	for (const unsigned char *c = (const unsigned char *)text; *c; c++) {
+		const unsigned char *run = c;
+
+		// As they are, the characters up to one that needs an escape.
+		while (*c >= 0x20 && *c != '"' && *c != '\\')
+			c++;
+		sb_put(s, (const char *)run, c - run);
+		if (!*c)
+			break;
 		if (*c == '"' || *c == '\\') {
 			char e[2] = { '\\', (char)*c };
 			sb_put(s, e, 2);
-		} else if (*c < 0x20) {
-			sb_printf(s, "\\u%04x", *c);
 		} else {
-			sb_put(s, (const char *)c, 1);
+			sb_printf(s, "\\u%04x", *c);
 		}
 	}
 	sb_put(s, "\"", 1);
@@ -147,7 +197,7 @@ static void sb_shape(struct sbuf *s, const unsigned *shape, unsigned rank)
 {
 	sb_put(s, "[", 1);
 	for (unsigned i = 0; i < rank; i++)
-		sb_printf(s, i ? ",%u" : "%u", shape[i]);
+		sb_putu(s, i ? "," : "", shape[i]);
 	sb_put(s, "]", 1);
 }
 
@@ -1007,7 +1057,8 @@ kwnn_builder *kwnn_builder_new(kwnn *nn)
 	b->nn = nn;
 	b->id = kwnn_id(nn);
 	msg_begin(b);
-	sb_printf(&b->cmd, "{\"op\":\"builder\",\"id\":%u}", b->id);
+	sb_putu(&b->cmd, "{\"op\":\"builder\",\"id\":", b->id);
+	sb_put(&b->cmd, "}", 1);
 	return b;
 }
 
@@ -1028,7 +1079,7 @@ void kwnn_builder_free(kwnn_builder *b)
 		return;
 	// What collected is dropped; the builder itself may have reached the host with an earlier job.
 	builder_reset(b);
-	int n = snprintf(cmd, sizeof(cmd), "[{\"op\":\"destroy\",\"ids\":[%u]}]", b->id);
+	int n = cmd_put(cmd, sizeof(cmd), "[{\"op\":\"destroy\",\"ids\":[", b->id, "]}]");
 	char saved[sizeof(b->nn->err)];
 	memcpy(saved, b->nn->err, sizeof(saved));
 	job_run(b->nn, cmd, n, NULL, 0, SMALL_REPLY);
@@ -1044,7 +1095,9 @@ kwnn_operand kwnn_input(kwnn_builder *b, const char *name, const char *type, con
 		return 0;
 	id = kwnn_id(b->nn);
 	msg_begin(b);
-	sb_printf(&b->cmd, "{\"op\":\"input\",\"b\":%u,\"id\":%u,\"name\":", b->id, id);
+	sb_putu(&b->cmd, "{\"op\":\"input\",\"b\":", b->id);
+	sb_putu(&b->cmd, ",\"id\":", id);
+	sb_puts(&b->cmd, ",\"name\":");
 	sb_string(&b->cmd, name);
 	sb_puts(&b->cmd, ",\"desc\":{\"dataType\":");
 	sb_string(&b->cmd, type);
@@ -1057,7 +1110,9 @@ kwnn_operand kwnn_input(kwnn_builder *b, const char *name, const char *type, con
 static void constant_msg(kwnn_builder *b, unsigned id, const char *type, const unsigned *shape, unsigned rank)
 {
 	msg_begin(b);
-	sb_printf(&b->cmd, "{\"op\":\"constant\",\"b\":%u,\"id\":%u,\"desc\":{\"dataType\":", b->id, id);
+	sb_putu(&b->cmd, "{\"op\":\"constant\",\"b\":", b->id);
+	sb_putu(&b->cmd, ",\"id\":", id);
+	sb_puts(&b->cmd, ",\"desc\":{\"dataType\":");
 	sb_string(&b->cmd, type);
 	sb_puts(&b->cmd, ",\"shape\":");
 	sb_shape(&b->cmd, shape, rank);
@@ -1081,26 +1136,32 @@ kwnn_operand kwnn_constant(kwnn_builder *b, const char *type, const unsigned *sh
 		// In parts, each a job of its own: a data object, filled, then taken by the constant.
 		unsigned did = kwnn_id(b->nn);
 		msg_begin(b);
-		sb_printf(&b->cmd, "{\"op\":\"data\",\"id\":%u,\"size\":%zu}", did, size);
+		sb_putu(&b->cmd, "{\"op\":\"data\",\"id\":", did);
+		sb_putu(&b->cmd, ",\"size\":", size);
+		sb_put(&b->cmd, "}", 1);
 		for (size_t off = 0; off < size; off += PART_MAX) {
 			size_t n = size - off < PART_MAX ? size - off : PART_MAX;
 			buf = builder_buf(b, (const char *)data + off, n, 0);
 			if (buf < 0)
 				return 0;
 			msg_begin(b);
-			sb_printf(&b->cmd, "{\"op\":\"append\",\"data\":%u,\"buf\":%d}", did, buf);
+			sb_putu(&b->cmd, "{\"op\":\"append\",\"data\":", did);
+			sb_putu(&b->cmd, ",\"buf\":", buf);
+			sb_put(&b->cmd, "}", 1);
 			if (!builder_flush(b))
 				return 0;
 		}
 		constant_msg(b, id, type, shape, rank);
-		sb_printf(&b->cmd, ",\"data\":%u}", did);
+		sb_putu(&b->cmd, ",\"data\":", did);
+		sb_put(&b->cmd, "}", 1);
 		return id;
 	}
 	buf = builder_buf(b, data, size, size <= SMALL_CONSTANT);
 	if (buf < 0)
 		return 0;
 	constant_msg(b, id, type, shape, rank);
-	sb_printf(&b->cmd, ",\"buf\":%d}", buf);
+	sb_putu(&b->cmd, ",\"buf\":", buf);
+	sb_put(&b->cmd, "}", 1);
 	// The caller's memory is read now, not later.
 	if (size > SMALL_CONSTANT && !builder_flush(b))
 		return 0;
@@ -1115,7 +1176,9 @@ kwnn_operand kwnn_scalar(kwnn_builder *b, const char *type, double value)
 		return 0;
 	id = kwnn_id(b->nn);
 	msg_begin(b);
-	sb_printf(&b->cmd, "{\"op\":\"constant\",\"b\":%u,\"id\":%u,\"dataType\":", b->id, id);
+	sb_putu(&b->cmd, "{\"op\":\"constant\",\"b\":", b->id);
+	sb_putu(&b->cmd, ",\"id\":", id);
+	sb_puts(&b->cmd, ",\"dataType\":");
 	sb_string(&b->cmd, type);
 	sb_puts(&b->cmd, ",\"value\":");
 	sb_number(&b->cmd, value);
@@ -1132,7 +1195,11 @@ static int format_args(struct sbuf *s, const char *fmt, va_list ap)
 			continue;
 		}
 		if (*c != '%') {
-			sb_put(s, c, 1);
+			// As it is, up to the next character that means something.
+			size_t n = strcspn(c, "'%");
+
+			sb_put(s, c, n);
+			c += n - 1;
 			continue;
 		}
 		c++;
@@ -1143,12 +1210,15 @@ static int format_args(struct sbuf *s, const char *fmt, va_list ap)
 			sb_put(s, "[", 1);
 			if (*c == 'o' || *c == 'u') {
 				const unsigned *v = va_arg(ap, const unsigned *);
-				for (unsigned i = 0; i < n; i++)
-					sb_printf(s, *c == 'o' ? "%s{\"$\":%u}" : "%s%u", i ? "," : "", v[i]);
+				for (unsigned i = 0; i < n; i++) {
+					sb_putu(s, *c == 'o' ? (i ? ",{\"$\":" : "{\"$\":") : i ? "," : "", v[i]);
+					if (*c == 'o')
+						sb_put(s, "}", 1);
+				}
 			} else if (*c == 'd') {
 				const int *v = va_arg(ap, const int *);
 				for (unsigned i = 0; i < n; i++)
-					sb_printf(s, i ? ",%d" : "%d", v[i]);
+					sb_puti(s, i ? "," : "", v[i]);
 			} else if (*c == 'g') {
 				const double *v = va_arg(ap, const double *);
 				for (unsigned i = 0; i < n; i++) {
@@ -1163,11 +1233,11 @@ static int format_args(struct sbuf *s, const char *fmt, va_list ap)
 			continue;
 		}
 		switch (*c) {
-		case 'o': sb_printf(s, "{\"$\":%u}", va_arg(ap, unsigned)); break;
-		case 'd': sb_printf(s, "%d", va_arg(ap, int)); break;
-		case 'u': sb_printf(s, "%u", va_arg(ap, unsigned)); break;
+		case 'o': sb_putu(s, "{\"$\":", va_arg(ap, unsigned)), sb_put(s, "}", 1); break;
+		case 'd': sb_puti(s, "", va_arg(ap, int)); break;
+		case 'u': sb_putu(s, "", va_arg(ap, unsigned)); break;
 		case 'g': sb_number(s, va_arg(ap, double)); break;
-		case 'n': sb_printf(s, "{\"n\":\"%lld\"}", va_arg(ap, long long)); break;
+		case 'n': sb_puti(s, "{\"n\":\"", va_arg(ap, long long)), sb_puts(s, "\"}"); break;
 		case 's': sb_string(s, va_arg(ap, const char *)); break;
 		case 'b': sb_puts(s, va_arg(ap, int) ? "true" : "false"); break;
 		case 'j': sb_puts(s, va_arg(ap, const char *)); break;
@@ -1183,18 +1253,19 @@ static int call_v(kwnn_builder *b, kwnn_operand *results, unsigned n, int list, 
 	if (builder_room(b, 0))
 		return -EIO;
 	msg_begin(b);
-	sb_printf(&b->cmd, "{\"op\":\"call\",\"b\":%u,\"name\":", b->id);
+	sb_putu(&b->cmd, "{\"op\":\"call\",\"b\":", b->id);
+	sb_puts(&b->cmd, ",\"name\":");
 	sb_string(&b->cmd, operation);
 	if (list) {
 		sb_puts(&b->cmd, ",\"ids\":[");
 		for (unsigned i = 0; i < n; i++) {
 			results[i] = kwnn_id(b->nn);
-			sb_printf(&b->cmd, i ? ",%u" : "%u", results[i]);
+			sb_putu(&b->cmd, i ? "," : "", results[i]);
 		}
 		sb_puts(&b->cmd, "]");
 	} else {
 		results[0] = kwnn_id(b->nn);
-		sb_printf(&b->cmd, ",\"id\":%u", results[0]);
+		sb_putu(&b->cmd, ",\"id\":", results[0]);
 	}
 	sb_puts(&b->cmd, ",\"args\":");
 	if (format_args(&b->cmd, args, ap)) {
@@ -1235,7 +1306,8 @@ int kwnn_describe(kwnn_builder *b, kwnn_operand operand, struct kwnn_desc *desc)
 	if (builder_room(b, 0))
 		return -EIO;
 	msg_begin(b);
-	sb_printf(&b->cmd, "{\"op\":\"describe\",\"ids\":[%u]}", operand);
+	sb_putu(&b->cmd, "{\"op\":\"describe\",\"ids\":[", operand);
+	sb_puts(&b->cmd, "]}");
 	ok = builder_flush(b);
 	if (!ok)
 		return -EIO;
@@ -1301,7 +1373,7 @@ void kwnn_graph_free(kwnn_graph *g)
 	if (!g)
 		return;
 	if (g->id) {
-		int n = snprintf(cmd, sizeof(cmd), "[{\"op\":\"destroy\",\"ids\":[%u]}]", g->id);
+		int n = cmd_put(cmd, sizeof(cmd), "[{\"op\":\"destroy\",\"ids\":[", g->id, "]}]");
 		char saved[sizeof(g->nn->err)];
 		memcpy(saved, g->nn->err, sizeof(saved));
 		job_run(g->nn, cmd, n, NULL, 0, SMALL_REPLY);
@@ -1335,12 +1407,14 @@ kwnn_graph *kwnn_build(kwnn_builder *b, const char *const *names, const kwnn_ope
 		goto out;
 	id = kwnn_id(nn);
 	msg_begin(b);
-	sb_printf(&b->cmd, "{\"op\":\"build\",\"b\":%u,\"id\":%u,\"outputs\":{", b->id, id);
+	sb_putu(&b->cmd, "{\"op\":\"build\",\"b\":", b->id);
+	sb_putu(&b->cmd, ",\"id\":", id);
+	sb_puts(&b->cmd, ",\"outputs\":{");
 	for (unsigned i = 0; i < n; i++) {
 		if (i)
 			sb_puts(&b->cmd, ",");
 		sb_string(&b->cmd, names[i]);
-		sb_printf(&b->cmd, ":%u", outputs[i]);
+		sb_putu(&b->cmd, ":", outputs[i]);
 	}
 	sb_puts(&b->cmd, "}}");
 	ok = builder_flush(b);
@@ -1433,11 +1507,21 @@ double kwnn_graph_build_ms(const kwnn_graph *g)
 	return g->build_ms;
 }
 
-// The compute job for these inputs and outputs: its command in g->cmd, its buffers in g->bufs.
-static int compute_job(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin, const struct kwnn_io *outputs, unsigned nout)
+// The job of these inferences: its command in the first graph's cmd, its buffers in its bufs, *@nbufs of them.
+static int compute_job(const struct kwnn_run *runs, unsigned nruns, unsigned *nbufs)
 {
-	unsigned n = nin + nout;
+	kwnn_graph *g = nruns ? runs[0].graph : NULL;
+	unsigned n = 0, at = 0;
 
+	if (!g)
+		return -EINVAL;
+	for (unsigned r = 0; r < nruns; r++) {
+		if (!runs[r].graph || runs[r].graph->nn != g->nn) {
+			set_error(g->nn, "compute: the graphs are not of one context");
+			return -EINVAL;
+		}
+		n += runs[r].nin + runs[r].nout;
+	}
 	if (n > g->capbufs) {
 		struct drm_kwnn_buf *bufs = realloc(g->bufs, n * sizeof(*bufs));
 		if (!bufs) {
@@ -1447,62 +1531,85 @@ static int compute_job(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin
 		g->bufs = bufs;
 		g->capbufs = n;
 	}
-	for (unsigned i = 0; i < nin; i++)
-		g->bufs[i] = make_buf(g->nn, inputs[i].data, inputs[i].size, DRM_KWNN_BUF_READ);
-	for (unsigned i = 0; i < nout; i++)
-		g->bufs[nin + i] = make_buf(g->nn, outputs[i].data, outputs[i].size, DRM_KWNN_BUF_WRITE);
 	struct sbuf *s = &g->cmd;
 	s->n = 0;
-	sb_printf(s, "[{\"op\":\"compute\",\"graph\":%u,\"inputs\":{", g->id);
-	for (unsigned i = 0; i < nin; i++) {
-		if (i)
-			sb_puts(s, ",");
-		sb_string(s, inputs[i].name);
-		sb_printf(s, ":%u", i);
+	for (unsigned r = 0; r < nruns; r++) {
+		const struct kwnn_run *run = &runs[r];
+
+		sb_putu(s, r ? ",{\"op\":\"compute\",\"graph\":" : "[{\"op\":\"compute\",\"graph\":", run->graph->id);
+		sb_puts(s, ",\"inputs\":{");
+		for (unsigned i = 0; i < run->nin; i++, at++) {
+			g->bufs[at] = make_buf(g->nn, run->inputs[i].data, run->inputs[i].size, DRM_KWNN_BUF_READ);
+			if (i)
+				sb_puts(s, ",");
+			sb_string(s, run->inputs[i].name);
+			sb_putu(s, ":", at);
+		}
+		sb_puts(s, "},\"outputs\":{");
+		for (unsigned i = 0; i < run->nout; i++, at++) {
+			g->bufs[at] = make_buf(g->nn, run->outputs[i].data, run->outputs[i].size, DRM_KWNN_BUF_WRITE);
+			if (i)
+				sb_puts(s, ",");
+			sb_string(s, run->outputs[i].name);
+			sb_putu(s, ":", at);
+		}
+		sb_puts(s, "}}");
 	}
-	sb_puts(s, "},\"outputs\":{");
-	for (unsigned i = 0; i < nout; i++) {
-		if (i)
-			sb_puts(s, ",");
-		sb_string(s, outputs[i].name);
-		sb_printf(s, ":%u", nin + i);
-	}
-	sb_puts(s, "}}]");
+	sb_puts(s, "]");
 	if (s->oom) {
 		set_error(g->nn, "out of memory");
 		return -ENOMEM;
 	}
+	*nbufs = n;
 	return 0;
 }
 
-int kwnn_compute(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin, const struct kwnn_io *outputs, unsigned nout)
+int kwnn_compute_all(const struct kwnn_run *runs, unsigned n)
 {
-	int err = compute_job(g, inputs, nin, outputs, nout);
+	unsigned nbufs;
+	int err = compute_job(runs, n, &nbufs);
+	kwnn_graph *g = err ? NULL : runs[0].graph;
 
 	if (err)
 		return err;
-	return job_run(g->nn, g->cmd.p, g->cmd.n, g->bufs, nin + nout, SMALL_REPLY) ? 0 : -EIO;
+	return job_run(g->nn, g->cmd.p, g->cmd.n, g->bufs, nbufs, SMALL_REPLY) ? 0 : -EIO;
 }
 
-int kwnn_compute_async(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin, const struct kwnn_io *outputs, unsigned nout)
+int kwnn_compute_all_async(const struct kwnn_run *runs, unsigned n)
 {
-	kwnn *nn = g->nn;
-	int err = compute_job(g, inputs, nin, outputs, nout);
+	unsigned nbufs;
+	int err = compute_job(runs, n, &nbufs);
 
 	if (err)
 		return err;
+	kwnn_graph *g = runs[0].graph;
+	kwnn *nn = g->nn;
 	struct drm_kwnn_submit s = {
-		.cmd = (uintptr_t)g->cmd.p, .bufs = (uintptr_t)g->bufs, .cmd_size = g->cmd.n, .nbufs = nin + nout,
+		.cmd = (uintptr_t)g->cmd.p, .bufs = (uintptr_t)g->bufs, .cmd_size = g->cmd.n, .nbufs = nbufs,
 		.reply_size = SMALL_REPLY, .flags = DRM_KWNN_SUBMIT_EVENT,
 	};
 	if (nn->debug)
-		fprintf(stderr, "kwnn: %9.3f > %s (%u buffers, not waited for)\n", (now_ns() - nn->opened) / 1e6, g->cmd.p, nin + nout);
+		fprintf(stderr, "kwnn: %9.3f > %s (%u buffers, not waited for)\n", (now_ns() - nn->opened) / 1e6, g->cmd.p, nbufs);
 	if (ioctl(nn->fd, DRM_IOCTL_KWNN_SUBMIT, &s) < 0) {
 		err = -errno;
 		set_error(nn, "submit: %s", strerror(errno));
 		return err;
 	}
 	return s.job;
+}
+
+int kwnn_compute(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin, const struct kwnn_io *outputs, unsigned nout)
+{
+	const struct kwnn_run run = { g, inputs, nin, outputs, nout };
+
+	return kwnn_compute_all(&run, 1);
+}
+
+int kwnn_compute_async(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin, const struct kwnn_io *outputs, unsigned nout)
+{
+	const struct kwnn_run run = { g, inputs, nin, outputs, nout };
+
+	return kwnn_compute_all_async(&run, 1);
 }
 
 int kwnn_done(kwnn *nn)
@@ -1555,7 +1662,8 @@ kwnn_tensor *kwnn_tensor_new(kwnn *nn, const struct kwnn_desc *desc, unsigned fl
 	t->nn = nn;
 	t->id = kwnn_id(nn);
 	t->size = kwnn_desc_size(nn, desc);
-	sb_printf(&cmd, "[{\"op\":\"tensor\",\"id\":%u,\"desc\":{\"dataType\":", t->id);
+	sb_putu(&cmd, "[{\"op\":\"tensor\",\"id\":", t->id);
+	sb_puts(&cmd, ",\"desc\":{\"dataType\":");
 	sb_string(&cmd, desc->type);
 	sb_puts(&cmd, ",\"shape\":");
 	sb_shape(&cmd, desc->shape, desc->rank);
@@ -1578,7 +1686,7 @@ void kwnn_tensor_free(kwnn_tensor *t)
 
 	if (!t)
 		return;
-	int n = snprintf(cmd, sizeof(cmd), "[{\"op\":\"destroy\",\"ids\":[%u]}]", t->id);
+	int n = cmd_put(cmd, sizeof(cmd), "[{\"op\":\"destroy\",\"ids\":[", t->id, "]}]");
 	char saved[sizeof(t->nn->err)];
 	memcpy(saved, t->nn->err, sizeof(saved));
 	job_run(t->nn, cmd, n, NULL, 0, SMALL_REPLY);
@@ -1591,23 +1699,24 @@ size_t kwnn_tensor_size(const kwnn_tensor *t)
 	return t->size;
 }
 
+// A tensor's write or read; @op is the message up to the tensor's number.
 static int tensor_io(kwnn_tensor *t, const char *op, void *data, size_t size, unsigned flags)
 {
 	struct drm_kwnn_buf buf = make_buf(t->nn, data, size, flags);
 	char cmd[80];
-	int n = snprintf(cmd, sizeof(cmd), "[{\"op\":\"%s\",\"tensor\":%u,\"buf\":0}]", op, t->id);
+	int n = cmd_put(cmd, sizeof(cmd), op, t->id, ",\"buf\":0}]");
 
 	return job_run(t->nn, cmd, n, &buf, 1, SMALL_REPLY) ? 0 : -EIO;
 }
 
 int kwnn_tensor_write(kwnn_tensor *t, const void *data, size_t size)
 {
-	return tensor_io(t, "write", (void *)data, size, DRM_KWNN_BUF_READ);
+	return tensor_io(t, "[{\"op\":\"write\",\"tensor\":", (void *)data, size, DRM_KWNN_BUF_READ);
 }
 
 int kwnn_tensor_read(kwnn_tensor *t, void *data, size_t size)
 {
-	return tensor_io(t, "read", data, size, DRM_KWNN_BUF_WRITE);
+	return tensor_io(t, "[{\"op\":\"read\",\"tensor\":", data, size, DRM_KWNN_BUF_WRITE);
 }
 
 int kwnn_dispatch(kwnn_graph *g, const struct kwnn_binding *inputs, unsigned nin, const struct kwnn_binding *outputs, unsigned nout)
@@ -1615,19 +1724,20 @@ int kwnn_dispatch(kwnn_graph *g, const struct kwnn_binding *inputs, unsigned nin
 	struct sbuf cmd = { 0 };
 	int err;
 
-	sb_printf(&cmd, "[{\"op\":\"dispatch\",\"graph\":%u,\"inputs\":{", g->id);
+	sb_putu(&cmd, "[{\"op\":\"dispatch\",\"graph\":", g->id);
+	sb_puts(&cmd, ",\"inputs\":{");
 	for (unsigned i = 0; i < nin; i++) {
 		if (i)
 			sb_puts(&cmd, ",");
 		sb_string(&cmd, inputs[i].name);
-		sb_printf(&cmd, ":%u", inputs[i].tensor->id);
+		sb_putu(&cmd, ":", inputs[i].tensor->id);
 	}
 	sb_puts(&cmd, "},\"outputs\":{");
 	for (unsigned i = 0; i < nout; i++) {
 		if (i)
 			sb_puts(&cmd, ",");
 		sb_string(&cmd, outputs[i].name);
-		sb_printf(&cmd, ":%u", outputs[i].tensor->id);
+		sb_putu(&cmd, ":", outputs[i].tensor->id);
 	}
 	sb_puts(&cmd, "}}]");
 	if (cmd.oom) {
