@@ -52,6 +52,8 @@ const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
 
 /** Spare buffers kept for tensor reads into buffers of several segments, and their bytes in all. */
+/** Commands up to this many bytes are kept to be recognized when they come again. */
+const CMD_KEPT = 512;
 const SPARE_MAX = 4;
 const SPARE_MAX_BYTES = 64 << 20;
 
@@ -138,6 +140,13 @@ export interface NnJob {
 	id: number;
 	/** The command stream, copied out at submit. */
 	cmd: string;
+	/**
+	 * Where the command's parsed messages are kept when the same bytes may
+	 * come again (a program's compute, frame after frame): the job that
+	 * parses fills it, the next with the same command reads it. Nothing
+	 * writes to a message.
+	 */
+	parsed?: { msgs: unknown };
 	bufs: NnBuf[];
 	replyAt: number;
 	replyMax: number;
@@ -217,7 +226,14 @@ export class NnDevice {
 	/** What the host is (attached), or why there is none: the text of struct kwnn_hinfo. */
 	#text = "";
 	#events = 0;
-	#jobs = new Map<string, NnJob>();
+	/** By ctx * 2^32 + id. */
+	#jobs = new Map<number, NnJob>();
+	/** The memory's buffer and views on all of it, made again when the memory grows. */
+	#buf: ArrayBufferLike | undefined;
+	#mem8!: Uint8Array;
+	#dv!: DataView;
+	/** The last short command: its bytes, its text and its parsed messages (NnJob.parsed). */
+	#lastCmd: { bytes: Uint8Array; text: string; parsed: { msgs: unknown } } | undefined;
 	#done: Done[] = [];
 	/** Where buffers of several segments are gathered: one, grown as needed, since WebNN copies at its calls. */
 	#gather: Uint8Array | undefined;
@@ -268,7 +284,13 @@ export class NnDevice {
 	}
 
 	#u8(): Uint8Array {
-		return new Uint8Array(this.#memory().buffer);
+		const buf = this.#memory().buffer;
+		if (buf !== this.#buf) {
+			this.#buf = buf;
+			this.#mem8 = new Uint8Array(buf);
+			this.#dv = new DataView(buf);
+		}
+		return this.#mem8;
 	}
 
 	/**
@@ -383,7 +405,7 @@ export class NnDevice {
 	#end(job: NnJob, status: number, replyLen = 0): void {
 		job.alive = false;
 		job.aborted = undefined;
-		if (!this.#jobs.delete(`${job.ctx}:${job.id}`)) return;
+		if (!this.#jobs.delete(job.ctx * 0x100000000 + job.id)) return;
 		this.stats.completed++;
 		const now = performance.now();
 		this.stats.flightMs += now - job.at;
@@ -435,41 +457,49 @@ export class NnDevice {
 			wasm_driver_nn_submit: (ptr: number | bigint): number => {
 				if (!this.#attached || !this.end) return -ENODEV;
 				const t0 = performance.now();
-				const mem = this.#u8();
+				const mem = this.#u8(), dv = this.#dv;
 				const at = Number(ptr);
-				const dv = new DataView(mem.buffer, at, NN_HJOB_SIZE);
-				const ctx = dv.getUint32(0, true), id = dv.getUint32(4, true);
-				const cmdAt = Number(dv.getBigUint64(8, true)), cmdLen = dv.getUint32(16, true);
-				const nbufs = dv.getUint32(20, true), bufsAt = Number(dv.getBigUint64(24, true));
-				const replyAt = Number(dv.getBigUint64(32, true)), replyMax = dv.getUint32(40, true);
+				const ctx = dv.getUint32(at, true), id = dv.getUint32(at + 4, true);
+				const cmdAt = Number(dv.getBigUint64(at + 8, true)), cmdLen = dv.getUint32(at + 16, true);
+				const nbufs = dv.getUint32(at + 20, true), bufsAt = Number(dv.getBigUint64(at + 24, true));
+				const replyAt = Number(dv.getBigUint64(at + 32, true)), replyMax = dv.getUint32(at + 40, true);
 				if (cmdLen > NN_MAX_CMD || nbufs > NN_MAX_BUFS || replyMax > NN_MAX_REPLY) return -EINVAL;
-				const key = `${ctx}:${id}`;
+				const key = ctx * 0x100000000 + id;
 				if (this.#jobs.has(key)) return -EBUSY;
 				const bufs: NnBuf[] = [];
-				if (nbufs) {
-					const bv = new DataView(mem.buffer, bufsAt, nbufs * NN_HBUF_SIZE);
-					for (let i = 0; i < nbufs; i++) {
-						const o = i * NN_HBUF_SIZE;
-						const segsAt = Number(bv.getBigUint64(o, true)), nsegs = bv.getUint32(o + 8, true);
-						const flags = bv.getUint32(o + 12, true), size = Number(bv.getBigUint64(o + 16, true));
-						const segs: Array<[number, number]> = [];
-						let total = 0;
-						if (nsegs) {
-							const sv = new DataView(mem.buffer, segsAt, nsegs * NN_HSEG_SIZE);
-							for (let s = 0; s < nsegs; s++) {
-								const addr = Number(sv.getBigUint64(s * NN_HSEG_SIZE, true)), len = Number(sv.getBigUint64(s * NN_HSEG_SIZE + 8, true));
-								segs.push([addr, len]);
-								total += len;
-							}
-						}
-						if (total < size) return -EINVAL;
-						this.stats.segments += nsegs;
-						bufs.push({ flags, size, segs });
+				for (let i = 0; i < nbufs; i++) {
+					const o = bufsAt + i * NN_HBUF_SIZE;
+					const segsAt = Number(dv.getBigUint64(o, true)), nsegs = dv.getUint32(o + 8, true);
+					const flags = dv.getUint32(o + 12, true), size = Number(dv.getBigUint64(o + 16, true));
+					const segs: Array<[number, number]> = [];
+					let total = 0;
+					for (let s = 0; s < nsegs; s++) {
+						const addr = Number(dv.getBigUint64(segsAt + s * NN_HSEG_SIZE, true)), len = Number(dv.getBigUint64(segsAt + s * NN_HSEG_SIZE + 8, true));
+						segs.push([addr, len]);
+						total += len;
 					}
+					if (total < size) return -EINVAL;
+					this.stats.segments += nsegs;
+					bufs.push({ flags, size, segs });
 				}
-				// A copy: TextDecoder may refuse a shared memory's view, and the kernel reuses the bytes.
-				const cmd = textDecoder.decode(mem.slice(cmdAt, cmdAt + cmdLen));
-				const job: NnJob = { ctx, id, cmd, bufs, replyAt, replyMax, alive: true, direct: 0, aborted: undefined, at: t0 };
+				// The command: the last one's text and messages where the bytes are the same, else a copy decoded
+				// (TextDecoder may refuse a shared memory's view, and the kernel reuses the bytes).
+				let last = this.#lastCmd;
+				if (last && last.bytes.length === cmdLen) {
+					const b = last.bytes;
+					for (let i = 0; i < cmdLen; i++) {
+						if (mem[cmdAt + i] !== b[i]) {
+							last = undefined;
+							break;
+						}
+					}
+				} else last = undefined;
+				if (!last) {
+					const bytes = mem.slice(cmdAt, cmdAt + cmdLen);
+					last = { bytes, text: textDecoder.decode(bytes), parsed: { msgs: undefined } };
+					if (cmdLen <= CMD_KEPT) this.#lastCmd = last;
+				}
+				const job: NnJob = { ctx, id, cmd: last.text, parsed: last.parsed, bufs, replyAt, replyMax, alive: true, direct: 0, aborted: undefined, at: t0 };
 				this.#jobs.set(key, job);
 				const r = this.end.submit(job);
 				if (r) {
@@ -488,16 +518,19 @@ export class NnDevice {
 			wasm_driver_nn_reap: (ptr: number | bigint, max: number): number => {
 				const n = Math.min(max >>> 0, this.#done.length);
 				if (!n) return 0;
-				const dv = new DataView(this.#memory().buffer, Number(ptr), n * NN_HDONE_SIZE);
-				const batch = this.#done.splice(0, n);
+				this.#u8();
+				const dv = this.#dv, at = Number(ptr);
+				// (all of them, the usual case, without a second list)
+				const batch = n === this.#done.length ? this.#done : this.#done.splice(0, n);
+				if (batch === this.#done) this.#done = [];
 				const now = performance.now();
 				for (let i = 0; i < n; i++) {
-					const d = batch[i]!;
+					const d = batch[i]!, o = at + i * NN_HDONE_SIZE;
 					this.stats.reapMs += now - d.at;
-					dv.setUint32(i * NN_HDONE_SIZE, d.ctx, true);
-					dv.setUint32(i * NN_HDONE_SIZE + 4, d.job, true);
-					dv.setInt32(i * NN_HDONE_SIZE + 8, d.status, true);
-					dv.setUint32(i * NN_HDONE_SIZE + 12, d.replyLen, true);
+					dv.setUint32(o, d.ctx, true);
+					dv.setUint32(o + 4, d.job, true);
+					dv.setInt32(o + 8, d.status, true);
+					dv.setUint32(o + 12, d.replyLen, true);
 				}
 				if (this.#done.length) {
 					this.#events |= NN_EV_DONE;
@@ -921,9 +954,10 @@ export class NnHost implements Nn, NnEnd {
 			return;
 		}
 		try {
-			const parsed: unknown = JSON.parse(job.cmd);
+			const parsed: unknown = job.parsed?.msgs ?? JSON.parse(job.cmd);
 			if (!Array.isArray(parsed)) throw new StreamError("a job is a JSON array of messages");
 			msgs = parsed as Message[];
+			if (job.parsed) job.parsed.msgs = parsed;
 		} catch (e) {
 			this.#finish(c, job, { error: { index: -1, op: "", name: "StreamError", message: `not a job: ${errorMessage(e)}` } });
 			this.#next(c);

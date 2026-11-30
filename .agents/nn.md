@@ -360,8 +360,12 @@ from run to run, so differences of a few percent mean nothing.
   14, `dispatch()` 27, `readTensor()` 7; decoding and parsing the
   command 4), then 93 to 135 us until the read resolves, and 7 to 9 us
   until the kernel has reaped. On Node with the stand-in, where the
-  browser's part is next to nothing, the same round trip is 31 us and a
-  job that does nothing 8 us from the guest's ioctl to its return;
+  browser's part is next to nothing, the same round trip is 28 us and a
+  job that does nothing 5.5 us from the guest's ioctl to its return, 2.8
+  of them the host's (submit, completion and reap, timed without a
+  kernel; 4.2 before it kept its views of the memory and the parsed
+  messages of a command that comes again, as a program's compute does
+  frame after frame);
   pinning costs 34 ns a page (105 on the SMP kernel), and a job sent
   from another CPU than 0 costs 45 us more: two wake-ups across threads,
   to CPU 0 and back (`nntest cost`).
