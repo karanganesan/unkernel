@@ -319,6 +319,19 @@ export class WasiHost {
 		return events;
 	}
 
+	/** One event at `at` for the subscription at `sub` (its userdata), with no error. */
+	writeEvent(at: number, sub: number, type: number, nbytes: number): void {
+		const dv = this.dv();
+		dv.setUint32(at, dv.getUint32(sub, true), true);
+		dv.setUint32(at + 4, dv.getUint32(sub + 4, true), true);
+		dv.setUint32(at + 8, type << 16, true); // error 0 (u16), the type (u8)
+		dv.setUint32(at + 12, 0, true);
+		dv.setUint32(at + 16, nbytes >>> 0, true);
+		dv.setUint32(at + 20, Math.floor(nbytes / 0x100000000), true);
+		dv.setUint32(at + 24, 0, true);
+		dv.setUint32(at + 28, 0, true);
+	}
+
 	writeEvents(out: number, nevents: number, events: PollEvent[]): void {
 		const dv = this.dv();
 		events.forEach((ev, i) => {
@@ -486,21 +499,63 @@ export class WasiHost {
 			poll_oneoff: new WebAssembly.Suspending((inp: number, out: number, nsubs: number, nevents: number) => {
 				if (k.result) return never();
 				if (!nsubs) return ERRNO.INVAL;
-				const subs = w.subscriptions(inp, nsubs);
-				const now = w.ready(subs);
-				if (now.length) {
-					w.writeEvents(out, nevents, now);
-					return ERRNO.SUCCESS;
+				// The kernel's own polls (arch/wasm/kernel/wasi.c: stdin, a relative clock that is not the wall
+				// clock's, or both) are every idle wait and every look for console input, so they are read and
+				// answered here without the general path's objects and BigInts. `ready` writes the events that
+				// are ready now and returns whether there are any; `wait` is the time to the clock (ms).
+				let ready: () => boolean, wait = Infinity;
+				const dv = w.dv();
+				let stdinAt = -1, clockAt = -1, deadline = 0, plain = nsubs <= 2;
+				for (let i = 0; plain && i < nsubs; i++) {
+					const b = inp + 48 * i, tag = dv.getUint8(b + 8);
+					if (tag === EVENTTYPE_FD_READ && stdinAt < 0 && w.fds.get(dv.getUint32(b + 16, true))?.type === "stdin") {
+						stdinAt = b;
+					} else if (tag === EVENTTYPE_CLOCK && clockAt < 0 && dv.getUint32(b + 16, true) !== CLOCK_REALTIME && !(dv.getUint16(b + 40, true) & SUBCLOCK_ABSTIME)) {
+						clockAt = b;
+						deadline = w.monotonicMs() + (dv.getUint32(b + 24, true) + dv.getUint32(b + 28, true) * 0x100000000) / 1e6;
+					} else {
+						plain = false;
+					}
 				}
-				// Events that arrived through a poller: handled, so do not wait (maybe no event at all, as after a wake).
-				if (k.poller?.idle()) {
-					w.writeEvents(out, nevents, w.ready(subs));
-					return ERRNO.SUCCESS;
+				if (plain) {
+					ready = () => {
+						const now = clockAt >= 0 ? w.monotonicMs() : 0;
+						let n = 0;
+						// (in the subscriptions' order)
+						for (let b = inp; b < inp + 48 * nsubs; b += 48) {
+							const queued = b === stdinAt ? w.stdinQueued() : 0;
+							if (b === stdinAt ? !queued : now < deadline) continue;
+							w.writeEvent(out + 32 * n++, b, b === stdinAt ? EVENTTYPE_FD_READ : EVENTTYPE_CLOCK, queued);
+						}
+						w.dv().setUint32(nevents, n, true);
+						return n > 0;
+					};
+					if (ready()) return ERRNO.SUCCESS;
+					// Events that arrived through a poller: handled, so do not wait (maybe no event at all, as after a wake).
+					if (k.poller?.idle()) {
+						ready();
+						return ERRNO.SUCCESS;
+					}
+					if (clockAt >= 0) wait = deadline - w.monotonicMs();
+				} else {
+					const subs = w.subscriptions(inp, nsubs);
+					const now = w.ready(subs);
+					if (now.length) {
+						w.writeEvents(out, nevents, now);
+						return ERRNO.SUCCESS;
+					}
+					if (k.poller?.idle()) {
+						w.writeEvents(out, nevents, w.ready(subs));
+						return ERRNO.SUCCESS;
+					}
+					for (const s of subs)
+						if (s.tag === EVENTTYPE_CLOCK) wait = Math.min(wait, Number(s.deadline! - w.clockNs(s.clock!)) / 1e6);
+					ready = () => {
+						w.writeEvents(out, nevents, w.ready(subs));
+						return true;
+					};
 				}
 				k.stats.idles++;
-				let wait = Infinity;
-				for (const s of subs)
-					if (s.tag === EVENTTYPE_CLOCK) wait = Math.min(wait, Number(s.deadline! - w.clockNs(s.clock!)) / 1e6);
 				return new Promise<number>((resolve) => {
 					let timer: ReturnType<typeof setTimeout> | null = null;
 					let settled = false;
@@ -511,7 +566,7 @@ export class WasiHost {
 						k.idleWake = null;
 						k.poller?.awake();
 						if (k.result) return; // stopped while idle: stay parked
-						w.writeEvents(out, nevents, w.ready(subs));
+						ready();
 						resolve(ERRNO.SUCCESS);
 					};
 					k.idleWake = done;
