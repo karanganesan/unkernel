@@ -257,6 +257,19 @@ test("nn: no navigator.ml is no device", async () => {
 	assert.equal(m.k.wasm_driver_nn_open(1), -ENODEV);
 });
 
+test("nn: a kernel that can have no device gets none, and no context is made", async () => {
+	// (a kernel without the driver, or a machine saved without the accelerator: instance.ts says which)
+	const m = machine();
+	m.dev.without = "this machine was saved without the accelerator; a boot gives it one";
+	let made = 0;
+	const create = m.ml.createContext.bind(m.ml);
+	m.ml.createContext = (o) => (made++, create(o));
+	await m.host.probe();
+	assert.deepEqual([m.host.status.state, m.host.status.why, made], ["absent", "this machine was saved without the accelerator; a boot gives it one", 0]);
+	await assert.rejects(m.host.ready, /saved without the accelerator/);
+	assert.equal(new NnDevice({ enabled: true, driver: false, memory: () => m.memory, raise: () => {} }).without, "this kernel has no kwnn driver");
+});
+
 test("nn: the context message says what this context is", async () => {
 	const m = machine();
 	const c = await m.context(1, { powerPreference: "low-power" });

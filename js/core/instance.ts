@@ -276,7 +276,8 @@ export interface CreateKernelOptions {
 	 * guest programs that ask for none; `fake` for the SDK's JavaScript
 	 * reference in place of navigator.ml, which Node needs). Default false:
 	 * the kernel registers nothing. In worker mode WebNN is the kernel
-	 * worker's.
+	 * worker's. With `restore`, a machine saved without the option stays
+	 * without the device (its driver never asked for one): `nn` says so.
 	 */
 	nn?: NnOption;
 	/**
@@ -1404,6 +1405,8 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		nnHost.device = kernel.nn;
 		kernel.nn.end = nnHost;
 		instance.attachNn(nnHost);
+		// A machine saved without the accelerator: its driver never asked for one, and a restored kernel does not ask.
+		if (opts.restore && !opts.restore.devices?.nn) kernel.nn.without ??= "this machine was saved without the accelerator; a boot gives it one";
 		// The boot does not wait for it: the kernel registers the device when this says a context can be made.
 		void nnHost.probe();
 	}

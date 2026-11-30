@@ -303,5 +303,24 @@ describe("kwnn", { skip: noDriver }, () => {
 				vm2.stop();
 			}
 		}
+		// The other way: a machine saved without the accelerator has no driver to give one, and the host says so.
+		const plain = await createKernel({ kernel: testKernel, mounts, log: () => {} });
+		let bare;
+		try {
+			await plain.exec("true", []);
+			bare = await plain.snapshot({ stop: true });
+		} finally {
+			plain.stop();
+		}
+		const vm3: Instance = await createKernel({ kernel: testKernel, restore: bare, nn: { fake: true }, mounts, log: () => {} });
+		try {
+			await assert.rejects(vm3.nn!.ready, /saved without the accelerator/);
+			assert.equal(vm3.nn!.status.state, "absent");
+			const r = await vm3.exec("sh", ["-c", "ls /dev/accel 2>&1; kwbox nn info; echo exit $?"]);
+			assert.match(r.stdout, /No such file[^]*exit 3\n$/, r.stdout + r.stderr);
+			assert.equal(await trouble(vm3), "");
+		} finally {
+			vm3.stop();
+		}
 	});
 });

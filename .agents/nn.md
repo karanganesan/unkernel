@@ -514,7 +514,12 @@ sources.debian.org, pkgs.alpinelinux.org.
     `NnDevice.abort()` ends one at once, or when its direct reads have
     settled, and the kernel keeps the job's memory until it has reaped
     it.
-  - Not in snapshots: a restore is a new host (the notifier above).
+  - Not in snapshots: a restore is a new host (the notifier above). A
+    machine saved without the option has a driver that never asked for a
+    device and, restored, does not ask: with the option on now the host
+    makes no context and `vm.nn.status` is absent, with that as its
+    reason (`NnDevice.without`, which also says so of a kernel without
+    the driver).
 - **Command stream** (`nn/PROTOCOL.md`): a job is JSON messages run in
   order, plus the buffers they name by index; the reply is JSON. The
   messages are WebNN's calls: `context`, `limits`, `builder`, `input`,

@@ -531,7 +531,10 @@ export class Kernel {
 		this.serial = new SerialDevice({ ports: opts.serialPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_SERIAL), send: opts.onSerial });
 		this.bluetooth = new BluetoothDevice({ enabled: opts.bluetooth, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_BT), send: opts.onBluetooth });
 		this.usb = new UsbDevice({ ports: opts.usbPorts, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_USB) });
-		this.nn = new NnDevice({ enabled: opts.nn, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_NN) });
+		this.nn = new NnDevice({
+			enabled: opts.nn, memory: () => this.memory, raise: () => this.raiseIrq(IRQ_NN),
+			driver: WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_driver_nn_init"),
+		});
 		if (opts.gpu) {
 			const gpu = new VirtioGpu({ memory: () => this.memory, display: this.display, backend: opts.gpuBackend, log: this.log });
 			this.virtio.add(gpu);

@@ -183,6 +183,8 @@ export interface NnDeviceStats {
 
 export interface NnDeviceOptions {
 	enabled?: boolean;
+	/** Does the kernel have the kwnn driver (its module imports wasm_driver_nn_init)? Default: it does. */
+	driver?: boolean;
 	memory: () => WebAssembly.Memory;
 	raise: () => void;
 }
@@ -200,6 +202,13 @@ export class NnDevice {
 	readonly enabled: boolean;
 	/** Did the kernel ask (wasm_driver_nn_init)? False for a kernel without kwnn. */
 	probed = false;
+	/**
+	 * Why this kernel can have no device whatever the host has, or null: it
+	 * has no kwnn driver, or it is a machine saved without the accelerator
+	 * (createKernel({ restore })), whose driver never asked for one and
+	 * will not ask now. WebNN's end then makes no context.
+	 */
+	without: string | null;
 	end: NnEnd | undefined;
 	stats: NnDeviceStats = { submitted: 0, completed: 0, aborted: 0, bytesRead: 0, bytesWritten: 0, views: 0, copies: 0, segments: 0, submitMs: 0, flightMs: 0, reapMs: 0, copyMs: 0 };
 	#attached = false;
@@ -217,6 +226,7 @@ export class NnDevice {
 
 	constructor(opts: NnDeviceOptions) {
 		this.enabled = !!opts.enabled;
+		this.without = opts.driver === false ? "this kernel has no kwnn driver" : null;
 		this.#memory = opts.memory;
 		this.#raise = opts.raise;
 	}
@@ -816,6 +826,7 @@ export class NnHost implements Nn, NnEnd {
 		const t0 = performance.now();
 		const first = this.#status.state === "probing";
 		try {
+			if (this.device?.without) throw new Error(this.device.without);
 			if (!this.#ml) throw new Error("no navigator.ml on this thread (WebNN is off or missing in this browser)");
 			if (!this.#Builder) throw new Error("no MLGraphBuilder on this thread");
 			const ctx = await this.#ml.createContext(this.#opts.contextOptions);

@@ -1495,7 +1495,9 @@ and the boot does not wait for it.
   answer to that context, so the box is never disabled. Sessions record
   nothing of it (the command line is the same, and a resume is a new
   host: the kernel's restore notifier drops the old device and the SDK
-  probes again).
+  probes again); a session saved with the option off resumes without the
+  device whatever the option says now, and the row says that a boot
+  gives it one.
 - `showNn()` (boot.ts): "asking the browser" (`vm.nn.status` probing),
   then what the browser gave (`status.description`, e.g. `WebNN
   (Chrome/158.0.0.0), 95 operations`) and from `vm.nn.stats` the contexts
