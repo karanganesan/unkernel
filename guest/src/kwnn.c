@@ -131,8 +131,10 @@ static int info_main(int argc, char **argv)
 		kwnn_close(nn);
 		return 0;
 	}
-	ioctl(kwnn_fd(nn), DRM_IOCTL_VERSION, &v);
-	printf("device        %s (%s %d.%d.%d: %s)\n", kwnn_path(nn), dname, v.version_major, v.version_minor, v.version_patchlevel, ddesc);
+	if (ioctl(kwnn_fd(nn), DRM_IOCTL_VERSION, &v) < 0)
+		printf("device        %s (no device: a host on a socket, KWNN_LINK)\n", kwnn_path(nn));
+	else
+		printf("device        %s (%s %d.%d.%d: %s)\n", kwnn_path(nn), dname, v.version_major, v.version_minor, v.version_patchlevel, ddesc);
 	printf("host          %s\n", kwnn_description(nn));
 	if (context_options)
 		printf("asked for     %s: %s\n", asked, context_options);
@@ -815,8 +817,10 @@ static int bench_main(int argc, char **argv)
 			run1(nn, g, x, 4, x + 4, 4);
 			for (int i = 0; i < runs; i++) {
 				double t0 = now_ms();
-				if (run1(nn, g, x, 4, x + 4, 4) || x[7] != 8)
+				if (run1(nn, g, x, 4, x + 4, 4) || x[7] != 8) {
+					fprintf(stderr, "kwnn: the round trip failed: %s\n", kwnn_error(nn));
 					return 1;
+				}
 				t[i] = now_ms() - t0;
 			}
 			double m = median(t, runs) * 1000;

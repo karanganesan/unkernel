@@ -74,6 +74,8 @@ int kwnn_available(char *path, size_t pathlen);
  * MLContextOptions as JSON (NULL: the host's default; the environment's
  * KWNN_OPTIONS when set). On failure NULL, and @err (if not NULL) says
  * why: no device (a browser without WebNN), or what the browser refused.
+ * With KWNN_LINK=tcp:HOST:PORT or unix:PATH in the environment the host is
+ * one that serves the stream on a socket, and no device is looked for.
  */
 kwnn *kwnn_open(const char *options, char *err, size_t errlen);
 void kwnn_close(kwnn *nn);
@@ -100,7 +102,7 @@ int kwnn_has_operation(const kwnn *nn, const char *name);
 unsigned kwnn_type_bits(const kwnn *nn, const char *type);
 /* The bytes a tensor of @desc takes, 0 for a type without a size here. */
 size_t kwnn_desc_size(const kwnn *nn, const struct kwnn_desc *desc);
-/* The file descriptor, for poll() with kwnn_compute_async(). */
+/* A file descriptor for poll() with kwnn_compute_async(): the device's, or with KWNN_LINK an eventfd. */
 int kwnn_fd(const kwnn *nn);
 
 /*

@@ -24,6 +24,9 @@
 //
 //   KWNN_DEVICE   the device file (default: the first /dev/accel/accel*
 //                 whose driver is kwnn)
+//   KWNN_LINK     tcp:HOST:PORT or unix:PATH: no device, but a host that
+//                 serves the stream on a socket (nn/PROTOCOL.md, The socket
+//                 link), for a program run where the library was built
 //   KWNN_OPTIONS  MLContextOptions (JSON) for kwnn_open(NULL)
 //   KWNN_DEBUG    1: every job and its reply on stderr, with the ms since the context was opened
 
@@ -33,14 +36,22 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <netdb.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 
 #include "kwnn_accel.h"
 
@@ -466,8 +477,11 @@ struct kwnn_region {
 
 static int64_t now_ns(void);
 
+struct link;
+
 struct kwnn {
 	int fd;
+	struct link *link;	/* KWNN_LINK: a socket in the device's place */
 	int debug;
 	int64_t opened;	/* when, for the debug lines' times */
 	int accelerated;
@@ -506,6 +520,433 @@ static int is_kwnn(int fd)
 		return 0;
 	name[v.name_len < sizeof(name) - 1 ? v.name_len : sizeof(name) - 1] = 0;
 	return !strcmp(name, "kwnn");
+}
+
+// ---------------------------------------------------------------------------
+// The socket link (KWNN_LINK): what the device's file is, for a program
+// that has none. A thread takes the host's frames as the kernel's interrupt
+// handler takes completions: it fills a job's buffers where they lie and
+// keeps its reply until the job is waited for. kwnn_fd() is an eventfd that
+// counts the jobs done that asked for an event.
+
+#define LINK_MAGIC 0x4c4e574b	/* "KWNL" */
+#define LINK_VERSION 1
+#define LINK_SUBMIT 1
+#define LINK_DONE 2
+
+struct link_job {
+	struct link_job *next;
+	unsigned id, flags;
+	int done, status;
+	unsigned reply_size, reply_len;
+	char *reply;
+	unsigned nwrites;
+	struct iovec_w { void *p; size_t n; } writes[];
+};
+
+struct link {
+	int sock, events;
+	pthread_t thread;
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	struct link_job *jobs;
+	unsigned next_job;
+	int dead;	/* the errno the link ended with */
+};
+
+static void put32(unsigned char *p, uint32_t v)
+{
+	p[0] = v, p[1] = v >> 8, p[2] = v >> 16, p[3] = v >> 24;
+}
+
+static uint32_t get32(const unsigned char *p)
+{
+	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static int link_read(int fd, void *buf, size_t n)
+{
+	char *p = buf;
+
+	while (n) {
+		ssize_t r = read(fd, p, n);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r <= 0)
+			return r ? -errno : -ECONNRESET;
+		p += r, n -= r;
+	}
+	return 0;
+}
+
+static int link_write(int fd, const void *buf, size_t n)
+{
+	const char *p = buf;
+
+	while (n) {
+		ssize_t r = send(fd, p, n, MSG_NOSIGNAL);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0)
+			return -errno;
+		p += r, n -= r;
+	}
+	return 0;
+}
+
+static void *link_thread(void *arg)
+{
+	struct link *l = arg;
+	unsigned char h[20];
+	char skip[4096];
+	int err;
+
+	while (!(err = link_read(l->sock, h, sizeof(h)))) {
+		unsigned len = get32(h + 12), data = get32(h + 16);
+		struct link_job *j;
+
+		if (get32(h) != LINK_DONE) {
+			err = -EPROTO;
+			break;
+		}
+		pthread_mutex_lock(&l->lock);
+		for (j = l->jobs; j && (j->id != get32(h + 4) || j->done); j = j->next)
+			;
+		pthread_mutex_unlock(&l->lock);
+		// (a job is freed only once it is done, and only this thread says so)
+		for (unsigned at = 0; !err && at < len;) {
+			unsigned n = len - at < sizeof(skip) ? len - at : sizeof(skip);
+			int keep = j && at < j->reply_size;
+
+			if (keep && n > j->reply_size - at)
+				n = j->reply_size - at;
+			err = link_read(l->sock, keep ? j->reply + at : skip, n);
+			at += n;
+		}
+		for (unsigned i = 0; !err && data && j && i < j->nwrites; i++)
+			err = link_read(l->sock, j->writes[i].p, j->writes[i].n);
+		if (err || !j) {
+			err = err ? err : -EPROTO;
+			break;
+		}
+		pthread_mutex_lock(&l->lock);
+		j->status = (int)get32(h + 8);
+		j->reply_len = len < j->reply_size ? len : j->reply_size;
+		// (before it is done: a waiter may take and free it from then on)
+		if (j->flags & DRM_KWNN_SUBMIT_EVENT)
+			eventfd_write(l->events, 1);
+		j->done = 1;
+		pthread_cond_broadcast(&l->cond);
+		pthread_mutex_unlock(&l->lock);
+	}
+	// The host is gone: every job ends as the device's do when it goes.
+	pthread_mutex_lock(&l->lock);
+	l->dead = err;
+	for (struct link_job *j = l->jobs; j; j = j->next) {
+		if (j->done)
+			continue;
+		j->status = -ENODEV;
+		j->done = 1;
+		if (j->flags & DRM_KWNN_SUBMIT_EVENT)
+			eventfd_write(l->events, 1);
+	}
+	pthread_cond_broadcast(&l->cond);
+	pthread_mutex_unlock(&l->lock);
+	return NULL;
+}
+
+static int link_connect(const char *to)
+{
+	int fd = -1, one = 1;
+
+	if (!strncmp(to, "unix:", 5)) {
+		struct sockaddr_un a = { .sun_family = AF_UNIX };
+
+		if (strlen(to + 5) >= sizeof(a.sun_path))
+			return -ENAMETOOLONG;
+		strcpy(a.sun_path, to + 5);
+		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+			int err = -errno;
+			close(fd);
+			return err;
+		}
+		return fd < 0 ? -errno : fd;
+	}
+	if (!strncmp(to, "tcp:", 4)) {
+		struct addrinfo hints = { .ai_socktype = SOCK_STREAM }, *res, *ai;
+		char host[256];
+		const char *port = strrchr(to + 4, ':');
+		int err = -EHOSTUNREACH;
+
+		if (!port || (size_t)(port - to - 4) >= sizeof(host))
+			return -EINVAL;
+		memcpy(host, to + 4, port - to - 4);
+		host[port - to - 4] = 0;
+		if (getaddrinfo(host, port + 1, &hints, &res))
+			return -EHOSTUNREACH;
+		for (ai = res; ai; ai = ai->ai_next) {
+			fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+			if (fd < 0)
+				continue;
+			if (!connect(fd, ai->ai_addr, ai->ai_addrlen))
+				break;
+			err = -errno;
+			close(fd);
+			fd = -1;
+		}
+		freeaddrinfo(res);
+		if (fd < 0)
+			return err;
+		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+		return fd;
+	}
+	return -EINVAL;
+}
+
+static void link_close(struct link *l)
+{
+	if (!l)
+		return;
+	shutdown(l->sock, SHUT_RDWR);
+	pthread_join(l->thread, NULL);
+	close(l->sock);
+	close(l->events);
+	while (l->jobs) {
+		struct link_job *j = l->jobs;
+		l->jobs = j->next;
+		free(j->reply);
+		free(j);
+	}
+	pthread_mutex_destroy(&l->lock);
+	pthread_cond_destroy(&l->cond);
+	free(l);
+}
+
+// Connect and greet: 0 with the job's limits and the host's description, or a negative errno with the error set.
+static int link_open(kwnn *nn, const char *to)
+{
+	unsigned char h[28];
+	pthread_condattr_t ca;
+	struct link *l;
+	char *text;
+	int fd = link_connect(to), err, status;
+
+	snprintf(nn->path, sizeof(nn->path), "%s", to);
+	if (fd < 0) {
+		if (fd == -EINVAL)
+			set_error(nn, "KWNN_LINK=%s: not tcp:HOST:PORT or unix:PATH", to);
+		else
+			set_error(nn, "no accelerator: KWNN_LINK=%s: %s", to, strerror(-fd));
+		return fd == -EINVAL ? fd : -ENOENT;
+	}
+	put32(h, LINK_MAGIC);
+	put32(h + 4, LINK_VERSION);
+	err = link_write(fd, h, 8);
+	if (!err)
+		err = link_read(fd, h, sizeof(h));
+	if (!err && get32(h) != LINK_MAGIC)
+		err = -EPROTO;
+	text = err ? NULL : calloc(1, (size_t)get32(h + 24) + 1);
+	if (!err && !text)
+		err = -ENOMEM;
+	if (!err)
+		err = link_read(fd, text, get32(h + 24));
+	if (err) {
+		set_error(nn, "KWNN_LINK=%s: %s", to, strerror(-err));
+		free(text);
+		close(fd);
+		return err;
+	}
+	status = (int)get32(h + 8);
+	if (status) {
+		// (the host's reason, as the kernel's log has it for a device that is not there)
+		set_error(nn, "no accelerator: %s", *text ? text : strerror(-status));
+		free(text);
+		close(fd);
+		return -ENOENT;
+	}
+	nn->info = (struct drm_kwnn_info){ .version = get32(h + 4), .max_cmd_size = get32(h + 12), .max_bufs = get32(h + 16), .max_reply_size = get32(h + 20) };
+	nn->description = text;
+	l = calloc(1, sizeof(*l));
+	if (l) {
+		l->sock = fd;
+		l->events = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE);
+		pthread_mutex_init(&l->lock, NULL);
+		pthread_condattr_init(&ca);
+		pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+		pthread_cond_init(&l->cond, &ca);
+		pthread_condattr_destroy(&ca);
+	}
+	if (!l || l->events < 0 || pthread_create(&l->thread, NULL, link_thread, l)) {
+		set_error(nn, "KWNN_LINK=%s: %s", to, l ? strerror(errno) : "out of memory");
+		if (l && l->events >= 0)
+			close(l->events);
+		free(l);
+		close(fd);
+		return -ENOMEM;
+	}
+	nn->link = l;
+	nn->fd = l->events;
+	return 0;
+}
+
+// Take a finished job off the list: its status and reply, as DRM_IOCTL_KWNN_WAIT gives them.
+static void link_take(struct link *l, struct link_job *j, char *reply, unsigned room, int *status, unsigned *len)
+{
+	struct link_job **pp;
+
+	for (pp = &l->jobs; *pp != j; pp = &(*pp)->next)
+		;
+	*pp = j->next;
+	*status = j->status;
+	*len = j->reply_len;
+	if (reply && j->reply)
+		memcpy(reply, j->reply, j->reply_len < room ? j->reply_len : room);
+	free(j->reply);
+	free(j);
+}
+
+static int link_wait(kwnn *nn, struct drm_kwnn_wait *w)
+{
+	struct link *l = nn->link;
+	struct timespec until = { .tv_sec = w->timeout_ns / 1000000000, .tv_nsec = w->timeout_ns % 1000000000 };
+	struct link_job *j;
+	int err = 0;
+
+	pthread_mutex_lock(&l->lock);
+	for (;;) {
+		for (j = l->jobs; j && j->id != w->job; j = j->next)
+			;
+		if (!j) {
+			err = -ENOENT;
+			break;
+		}
+		if (j->done) {
+			link_take(l, j, (char *)(uintptr_t)w->reply, w->reply_size, &w->status, &w->reply_len);
+			break;
+		}
+		if (w->timeout_ns == INT64_MAX)
+			pthread_cond_wait(&l->cond, &l->lock);
+		else if (!w->timeout_ns || pthread_cond_timedwait(&l->cond, &l->lock, &until) == ETIMEDOUT) {
+			// (one more look: it may have ended as the time did)
+			if (j->done)
+				continue;
+			err = -ETIMEDOUT;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&l->lock);
+	return err;
+}
+
+// DRM_IOCTL_KWNN_SUBMIT on the link: the job's frame, with the data of the buffers the host reads.
+static int link_submit(kwnn *nn, struct drm_kwnn_submit *s)
+{
+	struct link *l = nn->link;
+	const struct drm_kwnn_buf *bufs = (const void *)(uintptr_t)s->bufs;
+	size_t hlen = 20 + (size_t)s->nbufs * 16;
+	struct link_job *j = calloc(1, sizeof(*j) + s->nbufs * sizeof(j->writes[0]));
+	unsigned char *h = malloc(hlen);
+	int err = 0;
+
+	if (j && s->reply_size)
+		j->reply = malloc(s->reply_size);
+	if (!j || !h || (s->reply_size && !j->reply)) {
+		err = -ENOMEM;
+		goto out;
+	}
+	j->flags = s->flags;
+	j->reply_size = s->reply_size;
+	for (unsigned i = 0; i < s->nbufs; i++) {
+		unsigned char *b = h + 20 + i * 16;
+		char *p = (char *)(uintptr_t)bufs[i].ptr;
+
+		// (a range of the device's memory: here that is memory of the program)
+		for (unsigned r = 0; bufs[i].handle && r < nn->nregions; r++)
+			if (nn->regions[r].handle == bufs[i].handle)
+				p = nn->regions[r].base + bufs[i].ptr;
+		put32(b, bufs[i].size);
+		put32(b + 4, bufs[i].size >> 32);
+		put32(b + 8, bufs[i].flags);
+		put32(b + 12, 0);
+		if (bufs[i].flags & DRM_KWNN_BUF_WRITE)
+			j->writes[j->nwrites++] = (struct iovec_w){ p, bufs[i].size };
+	}
+	pthread_mutex_lock(&l->lock);
+	if (l->dead) {
+		pthread_mutex_unlock(&l->lock);
+		err = -ENODEV;
+		goto out;
+	}
+	j->id = s->job = ++l->next_job ? l->next_job : ++l->next_job;
+	j->next = l->jobs;
+	l->jobs = j;
+	put32(h, LINK_SUBMIT);
+	put32(h + 4, j->id);
+	put32(h + 8, s->cmd_size);
+	put32(h + 12, s->nbufs);
+	put32(h + 16, s->reply_size);
+	// (under the lock: frames of two threads do not mix)
+	err = link_write(l->sock, h, hlen);
+	if (!err)
+		err = link_write(l->sock, (const void *)(uintptr_t)s->cmd, s->cmd_size);
+	for (unsigned i = 0; !err && i < s->nbufs; i++) {
+		const char *p = (const char *)(uintptr_t)bufs[i].ptr;
+
+		if (!(bufs[i].flags & DRM_KWNN_BUF_READ))
+			continue;
+		for (unsigned r = 0; bufs[i].handle && r < nn->nregions; r++)
+			if (nn->regions[r].handle == bufs[i].handle)
+				p = nn->regions[r].base + bufs[i].ptr;
+		err = link_write(l->sock, p, bufs[i].size);
+	}
+	if (err) {
+		// The frame did not go whole: the link is of no more use, and the thread ends the job.
+		shutdown(l->sock, SHUT_RDWR);
+		err = 0;
+	}
+	pthread_mutex_unlock(&l->lock);
+	free(h);
+	s->status = -EINPROGRESS;
+	s->reply_len = 0;
+	if (s->flags & DRM_KWNN_SUBMIT_WAIT) {
+		struct drm_kwnn_wait w = { .reply = s->reply, .timeout_ns = INT64_MAX, .job = s->job, .reply_size = s->reply_size };
+
+		link_wait(nn, &w);
+		s->status = w.status;
+		s->reply_len = w.reply_len;
+	}
+	return 0;
+out:
+	if (j)
+		free(j->reply);
+	free(j);
+	free(h);
+	return err;
+}
+
+// The device's calls, on the file or on the link: 0, or -1 with errno set.
+static int dev_submit(kwnn *nn, struct drm_kwnn_submit *s)
+{
+	if (nn->link) {
+		int err = link_submit(nn, s);
+
+		errno = -err;
+		return err ? -1 : 0;
+	}
+	return ioctl(nn->fd, DRM_IOCTL_KWNN_SUBMIT, s);
+}
+
+static int dev_wait(kwnn *nn, struct drm_kwnn_wait *w)
+{
+	if (nn->link) {
+		int err = link_wait(nn, w);
+
+		errno = -err;
+		return err ? -1 : 0;
+	}
+	return ioctl(nn->fd, DRM_IOCTL_KWNN_WAIT, w);
 }
 
 // The accelerator, open: its fd and path, or a negative errno.
@@ -560,6 +1001,23 @@ void *kwnn_alloc(kwnn *nn, size_t size)
 	struct kwnn_region *r;
 	void *p = MAP_FAILED;
 
+	if (nn->link && size) {
+		// No device: memory of the program, named by a handle as the device's is.
+		static uint32_t handles;
+
+		create.size = (size + 4095) & ~(size_t)4095;
+		p = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		r = p == MAP_FAILED ? NULL : realloc(nn->regions, (nn->nregions + 1) * sizeof(*r));
+		if (!r) {
+			set_error(nn, "device memory: out of memory");
+			if (p != MAP_FAILED)
+				munmap(p, create.size);
+			return NULL;
+		}
+		nn->regions = r;
+		nn->regions[nn->nregions++] = (struct kwnn_region){ .base = p, .size = create.size, .handle = __atomic_add_fetch(&handles, 1, __ATOMIC_RELAXED) };
+		return p;
+	}
 	if (!size || ioctl(nn->fd, DRM_IOCTL_KWNN_BO_CREATE, &create) < 0) {
 		set_error(nn, "device memory: %s", size ? strerror(errno) : "no size");
 		return NULL;
@@ -590,7 +1048,8 @@ void kwnn_free(kwnn *nn, void *memory)
 			continue;
 		// (a job that still has it keeps the memory itself alive)
 		munmap(r->base, r->size);
-		ioctl(nn->fd, DRM_IOCTL_GEM_CLOSE, &gone);
+		if (!nn->link)
+			ioctl(nn->fd, DRM_IOCTL_GEM_CLOSE, &gone);
 		*r = nn->regions[--nn->nregions];
 		return;
 	}
@@ -598,7 +1057,24 @@ void kwnn_free(kwnn *nn, void *memory)
 
 int kwnn_available(char *path, size_t pathlen)
 {
-	int fd = find_device(path, pathlen);
+	const char *to = getenv("KWNN_LINK");
+	int fd;
+
+	if (to && *to) {
+		unsigned char h[28];
+
+		// The host's greeting says whether it has one.
+		fd = link_connect(to);
+		put32(h, LINK_MAGIC);
+		put32(h + 4, LINK_VERSION);
+		if (fd >= 0 && (link_write(fd, h, 8) || link_read(fd, h, sizeof(h)) || get32(h) != LINK_MAGIC || get32(h + 8))) {
+			close(fd);
+			fd = -1;
+		}
+		if (fd >= 0 && path)
+			snprintf(path, pathlen, "%s", to);
+	} else
+		fd = find_device(path, pathlen);
 
 	if (fd < 0)
 		return 0;
@@ -679,7 +1155,7 @@ static int job_wait(kwnn *nn, unsigned job, int64_t deadline_ns, size_t room, in
 {
 	struct drm_kwnn_wait w = { .reply = (uintptr_t)nn->reply, .timeout_ns = deadline_ns, .job = job, .reply_size = room };
 
-	while (ioctl(nn->fd, DRM_IOCTL_KWNN_WAIT, &w) < 0) {
+	while (dev_wait(nn, &w) < 0) {
 		if (errno == EINTR)
 			continue;
 		return -errno;
@@ -708,7 +1184,7 @@ static const char *job_run(kwnn *nn, const char *cmd, size_t len, const struct d
 		set_error(nn, "a job of %zu bytes and %u buffers is more than the device takes (%u, %u)", len, nbufs, nn->info.max_cmd_size, nn->info.max_bufs);
 		return NULL;
 	}
-	if (ioctl(nn->fd, DRM_IOCTL_KWNN_SUBMIT, &s) < 0) {
+	if (dev_submit(nn, &s) < 0) {
 		if (errno == ENODEV)
 			return job_reply(nn, -ENODEV, 0);
 		set_error(nn, "submit: %s", strerror(errno));
@@ -812,6 +1288,12 @@ kwnn *kwnn_open(const char *options, char *err, size_t errlen)
 	}
 	nn->debug = getenv("KWNN_DEBUG") && *getenv("KWNN_DEBUG") == '1';
 	nn->opened = now_ns();
+	nn->fd = -1;
+	if (getenv("KWNN_LINK") && *getenv("KWNN_LINK")) {
+		if (link_open(nn, getenv("KWNN_LINK")))
+			goto fail;
+		goto context;
+	}
 	nn->fd = find_device(nn->path, sizeof(nn->path));
 	if (nn->fd < 0) {
 		if (nn->fd == -ENOENT)
@@ -833,6 +1315,7 @@ kwnn *kwnn_open(const char *options, char *err, size_t errlen)
 		if (nn->description)
 			ioctl(nn->fd, DRM_IOCTL_KWNN_DEV_QUERY, &q);
 	}
+context:
 	if (!options || !*options)
 		options = getenv("KWNN_OPTIONS");
 	sb_puts(&cmd, "[{\"op\":\"context\"");
@@ -866,7 +1349,9 @@ void kwnn_close(kwnn *nn)
 	for (unsigned i = 0; i < nn->nregions; i++)
 		munmap(nn->regions[i].base, nn->regions[i].size);
 	free(nn->regions);
-	if (nn->fd >= 0)
+	if (nn->link)
+		link_close(nn->link);
+	else if (nn->fd >= 0)
 		close(nn->fd);
 	for (unsigned i = 0; i < nn->nops; i++)
 		free(nn->ops[i]);
@@ -1595,7 +2080,7 @@ int kwnn_compute_all_async(const struct kwnn_run *runs, unsigned n)
 	};
 	if (nn->debug)
 		fprintf(stderr, "kwnn: %9.3f > %s (%u buffers, not waited for)\n", (now_ns() - nn->opened) / 1e6, g->cmd.p, nbufs);
-	if (ioctl(nn->fd, DRM_IOCTL_KWNN_SUBMIT, &s) < 0) {
+	if (dev_submit(nn, &s) < 0) {
 		err = -errno;
 		set_error(nn, "submit: %s", strerror(errno));
 		return err;
@@ -1620,7 +2105,31 @@ int kwnn_compute_async(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin
 int kwnn_done(kwnn *nn)
 {
 	struct drm_kwnn_event_done ev;
-	ssize_t n = read(nn->fd, &ev, sizeof(ev));
+	ssize_t n;
+
+	if (nn->link) {
+		struct link *l = nn->link;
+		eventfd_t one;
+		int job = 0;
+
+		// (an event whose job was waited for meanwhile names none: the next one)
+		while (!job && !eventfd_read(l->events, &one)) {
+			struct link_job *found = NULL;
+
+			pthread_mutex_lock(&l->lock);
+			// (the oldest such job is the last in the list)
+			for (struct link_job *j = l->jobs; j; j = j->next)
+				if (j->done && (j->flags & DRM_KWNN_SUBMIT_EVENT))
+					found = j;
+			if (found) {
+				found->flags &= ~DRM_KWNN_SUBMIT_EVENT;
+				job = found->id;
+			}
+			pthread_mutex_unlock(&l->lock);
+		}
+		return job;
+	}
+	n = read(nn->fd, &ev, sizeof(ev));
 
 	if (n < 0)
 		return errno == EAGAIN || errno == EINTR ? 0 : -errno;

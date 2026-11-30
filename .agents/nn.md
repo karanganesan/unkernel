@@ -649,8 +649,26 @@ sources.debian.org, pkgs.alpinelinux.org.
   `kwbox` links it statically; other programs get `libkwnn.so.1` (In the
   guest), which exports the functions of `kwnn.h` (`nn/lib/kwnn.map`,
   version `KWNN_1`). A builder is gone after `kwnn_build()`, as WebNN's
-  is. A socket transport for programs run on the build machine
-  (`KWNN_LINK`) is not built.
+  is.
+- **Socket link** (`KWNN_LINK=tcp:HOST:PORT` or `unix:PATH`;
+  nn/PROTOCOL.md, The socket link): for a program run where the library
+  was built, as the Vulkan ICD's relay is (vk.md). The library sends its
+  jobs as frames, the buffers' bytes with them; a thread takes the
+  host's frames as the kernel's interrupt handler takes completions
+  (it fills a job's buffers and keeps its reply until the job is waited
+  for), and `kwnn_fd()` is an eventfd. `test/nn/native.sh` builds the
+  library and the tool for this machine (`$KW_BUILD/nn/native`);
+  `node test/nn/relay.mjs [--fake] -- CMD` serves a headless Chromium's
+  WebNN, or the stand-in in Node, and runs CMD with `KWNN_LINK` set. The
+  host's end (`test/nn/link.ts`) is `NnDevice` and `NnHost` on a memory
+  of its own, a connection an open file and a frame laid out as the
+  driver's `struct kwnn_hjob`, so what runs is the host's code under a
+  kernel. A host without WebNN answers the greeting with its reason,
+  and the tool exits 3 with it. Measured natively on this machine's
+  Chromium 158 (2026-11-30): the tool's 12 tests pass; a round trip of
+  16 bytes 0.28 ms; 1 to 16 MiB in and out at 100 to 125 MiB a second
+  each way (every byte crosses a TCP socket and a WebSocket: the link
+  is for checks, not for speed). The Python binding has no link.
 - **Tools** (`kwbox nn`, `guest/src/kwnn.c`, in the layer's static
   program): `info` (the device, what the browser said of itself, the
   data types with their sizes; `-v` every operation, `--limits` the

@@ -147,7 +147,7 @@ ln -s /usr/lib/kw/python/kwnn.py "$layer/usr/lib/python3/dist-packages/kwnn.py"
 kwnn_lib() {   # kwnn_lib TARGET DIR
 	mkdir -p "$layer/$2"
 	"$zig" cc -target "$1" -mcpu=generic -O2 -s "-ffile-prefix-map=$root/=" -fPIC -shared -Wl,-soname,libkwnn.so.1 \
-		"-Wl,--version-script=$root/nn/lib/kwnn.map" -o "$layer/$2/libkwnn.so.1" "$root/nn/lib/kwnn.c"
+		"-Wl,--version-script=$root/nn/lib/kwnn.map" -o "$layer/$2/libkwnn.so.1" "$root/nn/lib/kwnn.c" -lpthread
 	chmod 755 "$layer/$2/libkwnn.so.1"
 	ln -s libkwnn.so.1 "$layer/$2/libkwnn.so"
 }

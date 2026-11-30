@@ -106,6 +106,36 @@ context has no id: it is the file.
 - The host limits what one file holds (constants, tensors, data: 4 GiB by
   default): a message over it fails with `StreamError`.
 
+## The socket link
+
+A program run where the library was built has no accelerator device. With
+`KWNN_LINK=tcp:HOST:PORT` or `unix:PATH` its library sends the same jobs to
+a host that serves them on a socket (`test/nn/relay.mjs`; `test/nn/link.ts`
+is the host's end), and the socket is in the device's place: a connection
+is an open file, so a context, and its end closes it. Numbers are
+little-endian, 32 bits unless said.
+
+- The program greets with `"KWNL"` (0x4c4e574b) and the link's version
+  (1). The host answers with the same magic, its version, a status, the
+  limits of a job (the command's size, the number of buffers, the reply's
+  room: `struct drm_kwnn_info`'s) and a length with that many bytes of
+  text: status 0 and what the host says it is, or a negative errno
+  (`-ENODEV`) and why it has no accelerator, after which it closes.
+- A job is the frame `1, job, cmd_size, nbufs, reply_size`, then for each
+  buffer `size` (64 bits), `flags` (`DRM_KWNN_BUF_*`) and 0, then the
+  command stream, then the bytes of each buffer the host reads, in order.
+  The program chooses `job`, unique among its jobs in flight.
+- A job's end is the frame `2, job, status, reply_len, data`, then the
+  reply, then, if `data` is 1 (status 0), the bytes of each buffer the
+  host fills, in order. Status and reply are a job's (Jobs).
+- When the socket ends, the host ends the connection's jobs with its
+  context; the program's jobs in flight end with `-ENODEV`.
+
+The library's calls do what they do on the device: jobs waited for or not,
+`kwnn_fd()` for `poll()` (an eventfd here), memory of `kwnn_alloc()` (the
+program's own here). The data crosses the socket, so nothing is in place.
+The Python binding speaks to the device only.
+
 ## Versions
 
 A library checks `context`'s `version` and refuses another. Operations,
