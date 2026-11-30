@@ -133,6 +133,8 @@ export interface NnJob {
 	replyMax: number;
 	/** False once the kernel reaped it, or its file closed: guest memory is not touched for it any more. */
 	alive: boolean;
+	/** When the submit import returned (performance.now()). */
+	at: number;
 }
 
 /** What NnDevice asks of WebNN's end. */
@@ -155,6 +157,14 @@ export interface NnDeviceStats {
 	/** Buffers given to WebNN as a view on guest memory, and gathered or scattered through a copy. */
 	views: number;
 	copies: number;
+	/** Segments of all buffers (one each when the guest's pages are adjacent). */
+	segments: number;
+	/** Time (ms) inside the submit import, from its return to the job's completion, and from there to the kernel's reap. */
+	submitMs: number;
+	flightMs: number;
+	reapMs: number;
+	/** Time (ms) gathering and scattering buffers of several segments. */
+	copyMs: number;
 }
 
 export interface NnDeviceOptions {
@@ -168,6 +178,7 @@ interface Done {
 	job: number;
 	status: number;
 	replyLen: number;
+	at: number;
 }
 
 /** The kernel's end of kwnn: imports, IRQ 15, jobs between submit and reap. */
@@ -176,7 +187,7 @@ export class NnDevice {
 	/** Did the kernel ask (wasm_driver_nn_init)? False for a kernel without kwnn. */
 	probed = false;
 	end: NnEnd | undefined;
-	stats: NnDeviceStats = { submitted: 0, completed: 0, dropped: 0, bytesRead: 0, bytesWritten: 0, views: 0, copies: 0 };
+	stats: NnDeviceStats = { submitted: 0, completed: 0, dropped: 0, bytesRead: 0, bytesWritten: 0, views: 0, copies: 0, segments: 0, submitMs: 0, flightMs: 0, reapMs: 0, copyMs: 0 };
 	#attached = false;
 	/** Has WebNN's end said yet whether there is a device? Its first word is an event either way. */
 	#settled = false;
@@ -250,6 +261,7 @@ export class NnDevice {
 			return mem.subarray(addr, addr + Math.min(len, b.size));
 		}
 		this.stats.copies++;
+		const t0 = performance.now();
 		const out = new Uint8Array(b.size);
 		let n = 0;
 		for (const [addr, len] of b.segs) {
@@ -258,6 +270,7 @@ export class NnDevice {
 			n += take;
 			if (n >= b.size) break;
 		}
+		this.stats.copyMs += performance.now() - t0;
 		return out;
 	}
 
@@ -266,6 +279,7 @@ export class NnDevice {
 		const b = job.bufs[index];
 		if (!job.alive || !b || !(b.flags & NN_BUF_WRITE) || data.length !== b.size) return false;
 		const mem = this.#u8();
+		const t0 = performance.now();
 		let n = 0;
 		for (const [addr, len] of b.segs) {
 			const take = Math.min(len, b.size - n);
@@ -273,6 +287,7 @@ export class NnDevice {
 			n += take;
 			if (n >= b.size) break;
 		}
+		this.stats.copyMs += performance.now() - t0;
 		this.stats.bytesWritten += b.size;
 		if (b.segs.length > 1) this.stats.copies++;
 		return true;
@@ -294,7 +309,9 @@ export class NnDevice {
 			replyLen = reply.length;
 		} else if (reply) status = status || -EPROTO;
 		this.stats.completed++;
-		if (this.#done.push({ ctx: job.ctx, job: job.id, status, replyLen }) === 1) {
+		const now = performance.now();
+		this.stats.flightMs += now - job.at;
+		if (this.#done.push({ ctx: job.ctx, job: job.id, status, replyLen, at: now }) === 1) {
 			this.#events |= NN_EV_DONE;
 			this.#raise();
 		}
@@ -347,6 +364,7 @@ export class NnDevice {
 			},
 			wasm_driver_nn_submit: (ptr: number | bigint): number => {
 				if (!this.#attached || !this.end) return -ENODEV;
+				const t0 = performance.now();
 				const mem = this.#u8();
 				const at = Number(ptr);
 				const dv = new DataView(mem.buffer, at, NN_HJOB_SIZE);
@@ -375,12 +393,13 @@ export class NnDevice {
 							}
 						}
 						if (total < size) return -EINVAL;
+						this.stats.segments += nsegs;
 						bufs.push({ flags, size, segs });
 					}
 				}
 				// A copy: TextDecoder may refuse a shared memory's view, and the kernel reuses the bytes.
 				const cmd = textDecoder.decode(mem.slice(cmdAt, cmdAt + cmdLen));
-				const job: NnJob = { ctx, id, cmd, bufs, replyAt, replyMax, alive: true };
+				const job: NnJob = { ctx, id, cmd, bufs, replyAt, replyMax, alive: true, at: t0 };
 				this.#jobs.set(key, job);
 				const r = this.end.submit(job);
 				if (r) {
@@ -389,6 +408,11 @@ export class NnDevice {
 					return r;
 				}
 				this.stats.submitted++;
+				// (a job that completed during the call counted its flight from t0: take the call's time off again)
+				const now = performance.now();
+				this.stats.submitMs += now - t0;
+				if (job.alive) job.at = now;
+				else this.stats.flightMs -= now - t0;
 				return 0;
 			},
 			wasm_driver_nn_reap: (ptr: number | bigint, max: number): number => {
@@ -396,8 +420,10 @@ export class NnDevice {
 				if (!n) return 0;
 				const dv = new DataView(this.#memory().buffer, Number(ptr), n * NN_HDONE_SIZE);
 				const batch = this.#done.splice(0, n);
+				const now = performance.now();
 				for (let i = 0; i < n; i++) {
 					const d = batch[i]!;
+					this.stats.reapMs += now - d.at;
 					dv.setUint32(i * NN_HDONE_SIZE, d.ctx, true);
 					dv.setUint32(i * NN_HDONE_SIZE + 4, d.job, true);
 					dv.setInt32(i * NN_HDONE_SIZE + 8, d.status, true);

@@ -14,9 +14,11 @@
  *                               size, tensors, jobs not waited for, and
  *                               what the browser refuses. Operations the
  *                               context lacks are skipped
- *   kwnn bench [-n RUNS]        a job's round trip, tensor data in and out
+ *   kwnn bench [-n RUNS] [round] [data] [conv]
+ *                               a job's round trip, tensor data in and out
  *                               (MiB/s), and a convolution against the
- *                               same one in C on the guest's CPU
+ *                               same one in C on the guest's CPU; all
+ *                               three, or the ones named
  *   kwnn blur [-s SIGMA] [-c] IN.ppm OUT.ppm
  *                               a Gaussian blur of a picture (binary PPM)
  *                               as a WebNN graph; -c also runs it in C on
@@ -737,14 +739,29 @@ static int blur_main(int argc, char **argv)
 
 static int bench_main(int argc, char **argv)
 {
-	int runs = argc > 2 && !strcmp(argv[1], "-n") ? atoi(argv[2]) : 50;
-	kwnn *nn = open_or_exit();
-	double *t = malloc((runs > 0 ? runs : 1) * sizeof(*t));
+	int runs = 50, round = 0, data = 0, conv = 0;
 
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "-n") && i + 1 < argc)
+			runs = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "round"))
+			round = 1;
+		else if (!strcmp(argv[i], "data"))
+			data = 1;
+		else if (!strcmp(argv[i], "conv"))
+			conv = 1;
+		else
+			return 2;
+	}
 	if (runs < 1)
 		return 2;
+	if (!round && !data && !conv)
+		round = data = conv = 1;
+	kwnn *nn = open_or_exit();
+	double *t = malloc(runs * sizeof(*t));
+
 	printf("kwnn bench: %s, %d runs each\n", kwnn_description(nn), runs);
-	if (kwnn_has_operation(nn, "add")) {
+	if (round && kwnn_has_operation(nn, "add")) {
 		// The cost of a job: four floats in, four out.
 		kwnn_builder *b = kwnn_builder_new(nn);
 		unsigned shape[] = { 4 };
@@ -765,7 +782,7 @@ static int bench_main(int argc, char **argv)
 		printf("round trip    %.0f us (median; write, dispatch and read of 16 bytes in one job)\n", median(t, runs) * 1000);
 		kwnn_graph_free(g);
 	}
-	if (kwnn_has_operation(nn, "identity") && limit_has(nn, "input.dataTypes", "uint8")) {
+	if (data && kwnn_has_operation(nn, "identity") && limit_has(nn, "input.dataTypes", "uint8")) {
 		for (unsigned mib = 1; mib <= 16; mib *= 4) {
 			// Bytes through the device and back, untouched.
 			kwnn_builder *b = kwnn_builder_new(nn);
@@ -795,7 +812,7 @@ static int bench_main(int argc, char **argv)
 			free(y);
 		}
 	}
-	if (kwnn_has_operation(nn, "conv2d")) {
+	if (conv && kwnn_has_operation(nn, "conv2d")) {
 		// A 3x3 convolution of 32 channels on 128x128, here and in C.
 		enum { H = 128, W = 128, C = 32 };
 		kwnn_builder *b = kwnn_builder_new(nn);
@@ -866,6 +883,6 @@ int main(int argc, char **argv)
 	else if (!strcmp(cmd, "blur"))
 		r = blur_main(argc - 1, argv + 1);
 	if (r == 2)
-		fprintf(stderr, "usage: kwnn [info [-v | --limits] | test | bench [-n RUNS] | blur [-s SIGMA] [-c] IN.ppm|test:WxH OUT.ppm]\n");
+		fprintf(stderr, "usage: kwnn [info [-v | --limits] | test | bench [-n RUNS] [round] [data] [conv] | blur [-s SIGMA] [-c] IN.ppm|test:WxH OUT.ppm]\n");
 	return r;
 }
