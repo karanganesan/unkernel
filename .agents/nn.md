@@ -737,7 +737,12 @@ sources.debian.org, pkgs.alpinelinux.org.
     Before, each of these was 2.0 to 2.6 ms: every job read its reply
     through the buffer's `.raw`, a copy of all its room (a megabyte
     once the context's reply had been read), and made its encoder,
-    decoder, command buffer and structures anew.
+    decoder, command buffer and structures anew. A context is made in
+    16 to 26 ms (7 of them Python reading the browser's limits).
+    Importing the module compiles it wherever Python cannot keep its
+    bytecode beside it, 0.27 s: a user cannot write
+    `/usr/lib/kw/python/__pycache__`, root's first import does (into
+    the overlay), and nothing does that at boot.
 - **In the guest**, all in the kw layer, so in every image
   (`guest/base/build.sh`; kernel/guest.md): `kwbox nn`; the Python module
   at `/usr/lib/kw/python/kwnn.py`, linked into
