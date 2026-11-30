@@ -544,9 +544,12 @@ sources.debian.org, pkgs.alpinelinux.org.
   a tensor write or read goes by handle, in place. Other memory works
   everywhere too, pinned for each job. `KWNN_OPTIONS` (JSON) gives the context
   options of a program that passes none, so a user steers an unmodified
-  one; `KWNN_DEVICE` names the node; `KWNN_DEBUG=1` logs every job. Only
-  linked into `kwbox` so far: the shared library, `kwnn.pc` and a socket
-  transport for native tests (`KWNN_LINK`) are not built.
+  one; `KWNN_DEVICE` names the node; `KWNN_DEBUG=1` logs every job.
+  `kwbox` links it statically; other programs get `libkwnn.so.1` (In the
+  guest), which exports the functions of `kwnn.h` (`nn/lib/kwnn.map`,
+  version `KWNN_1`). A builder is gone after `kwnn_build()`, as WebNN's
+  is. A socket transport for programs run on the build machine
+  (`KWNN_LINK`) is not built.
 - **Tools** (`kwbox nn`, `guest/src/kwnn.c`, in the layer's static
   program): `info` (the device, what the browser said of itself, the
   data types with their sizes; `-v` every operation, `--limits` the
@@ -590,13 +593,26 @@ sources.debian.org, pkgs.alpinelinux.org.
   (the device's memory as a `memoryview`). `python3 -m kwnn` is `kwbox
   nn info` in short. Without an accelerator `createContext()` raises
   `kwnn.NoDevice`.
-- **In the guest**: `kwbox nn` is in the kw layer, and the Python module
+- **In the guest**, all in the kw layer, so in every image
+  (`guest/base/build.sh`; kernel/guest.md): `kwbox nn`; the Python module
   at `/usr/lib/kw/python/kwnn.py`, linked into
   `/usr/lib/python3/dist-packages` (Debian's Python finds it there) and
   put on `PYTHONPATH` by `/etc/profile.d/kw-nn.sh` (the others, virtual
-  environments). `/usr/lib/kw/rc`'s kwhotplug gives `/dev/accel/accel*`
-  mode 0666 (and the group `render` where the root has it), udev's
-  default for the class, whenever the device comes.
+  environments); and for programs in C or C++ the library, built for each
+  libc, with `/usr/include/kwnn.h`, the device's uAPI header
+  `/usr/include/drm/kwnn_accel.h` and pkg-config's `kwnn.pc`, so that `cc
+  app.c $(pkg-config --cflags --libs kwnn)` builds in either image.
+  glibc's `libkwnn.so.1` is in Debian's library directory
+  (`/usr/lib/aarch64-linux-gnu`, where plain `-lkwnn` finds it too);
+  musl's is in `/usr/lib/kw/musl`, outside what a glibc's `ldconfig`
+  reads, and its `kwnn.pc` gives the program a run path. Together 92 KiB
+  of the initramfs (41 KiB gzipped, 2026-11-30). `/usr/lib/kw/rc`'s
+  kwhotplug gives `/dev/accel/accel*` mode 0666 (and the group `render`
+  where the root has it), udev's default for the class, whenever the
+  device comes. Checked in both images as their user: `kwbox nn test`,
+  and `test/nn/app.c` built outside the guest with the layer's
+  `kwnn.pc` (`pnpm test:nn`; Debian's image is the release's, Alpine's
+  built here, 2026-11-30).
 - **Page** (web.md, Neural networks): on by default, saved only as
   `nn=0` (`?nn=`, the Neural networks box in Settings' Display and sound,
   under Guest Vulkan). The Environment tab's Neural networks row
@@ -626,9 +642,6 @@ sources.debian.org, pkgs.alpinelinux.org.
   a translation of ONNX Runtime's own WebNN provider
   (`onnxruntime/core/providers/webnn/`, MIT), which makes the same
   builder calls from C++.
-- **In the guest**: the shared library (a glibc build, for Debian),
-  `include/kwnn.h` and `pkgconfig/kwnn.pc` in the kw layer under
-  `/usr/lib/kw/`, with `PKG_CONFIG_PATH` set by `/etc/profile.d/kw-nn.sh`.
 - **Page**: an origin trial token for the page's origin when Chromium
   opens one (web.md, Running and deploying), so that its visitors need
   no flag.
@@ -755,12 +768,10 @@ check; 0 decides how much the plug-ins are worth:
    `blur.mjs` in Chrome with the flag on a Mac, on Windows 11 and on
    Linux with a GPU, their `--limits` output kept as test data.
    `onnxruntime-ep-webgpu` on kwvk (Guest interfaces).
-1. **The library for other programs.** A shared `libkwnn.so` (a glibc
-   build for Debian, a musl one for Alpine), `kwnn.h` and `kwnn.pc` in
-   the kw layer, and a socket transport (`KWNN_LINK`) so that a program
-   built on this machine reaches a host in headless Chromium. Check: a
-   program linked against the layer's library in each image; the tool's
-   tests natively through the socket.
+1. **A socket transport for the library** (`KWNN_LINK`), so that a
+   program built on this machine reaches a host in headless Chromium,
+   as the Vulkan ICD's relay does: what the plug-ins' checks run on.
+   Check: the tool's tests natively through the socket.
 2. **LiteRT delegate.** Check: MobileNetV2 and a segmentation model
    (float) through `ai-edge-litert` natively by the socket and in the
    guest, top-5 and the mask against the CPU's, every node delegated;

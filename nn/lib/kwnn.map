@@ -1,0 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (C) 2026 Karan Ganesan <hey@karanganesan.com> */
+/* What libkwnn.so.1 exports: the functions of kwnn.h. */
+KWNN_1 {
+	global: kwnn_*;
+	local: *;
+};

@@ -138,6 +138,23 @@ rm -rf "$obj"
 install -D -m 644 "$root/nn/py/kwnn.py" "$layer/usr/lib/kw/python/kwnn.py"
 mkdir -p "$layer/usr/lib/python3/dist-packages"
 ln -s /usr/lib/kw/python/kwnn.py "$layer/usr/lib/python3/dist-packages/kwnn.py"
+# kwnn's library for other programs: libkwnn.so.1 for each libc, with the
+# header, the device's uAPI header and pkg-config's file (rootfs/) where a
+# distro's compiler and pkg-config look, so that `cc app.c $(pkg-config
+# --cflags --libs kwnn)` builds against it in the guest. glibc's is in
+# Debian's library directory; musl's is outside what a glibc's ldconfig
+# reads, and its kwnn.pc names it to the program (an rpath).
+kwnn_lib() {   # kwnn_lib TARGET DIR
+	mkdir -p "$layer/$2"
+	"$zig" cc -target "$1" -mcpu=generic -O2 -s "-ffile-prefix-map=$root/=" -fPIC -shared -Wl,-soname,libkwnn.so.1 \
+		"-Wl,--version-script=$root/nn/lib/kwnn.map" -o "$layer/$2/libkwnn.so.1" "$root/nn/lib/kwnn.c"
+	chmod 755 "$layer/$2/libkwnn.so.1"
+	ln -s libkwnn.so.1 "$layer/$2/libkwnn.so"
+}
+kwnn_lib aarch64-linux-gnu.2.28 usr/lib/aarch64-linux-gnu
+kwnn_lib aarch64-linux-musl usr/lib/kw/musl
+install -D -m 644 "$root/nn/lib/kwnn.h" "$layer/usr/include/kwnn.h"
+install -D -m 644 "$root/nn/lib/kwnn_accel.h" "$layer/usr/include/drm/kwnn_accel.h"
 ln -s /kw/layer/usr/bin/kwbox "$stage/usr/bin/kwbox"   # for the base shell
 ln -s ../../bin/kwbox "$layer/usr/lib/kw/kwwasi"
 install_tree "$src/rootfs" "$layer"

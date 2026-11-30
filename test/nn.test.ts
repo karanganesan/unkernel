@@ -10,15 +10,20 @@
 // to CPU 0 and WebNN's end runs in the kernel's worker. Also: no device
 // without the option or where no context can be made (and why, in dmesg),
 // a device that goes and comes back under a program, waits interrupted by
-// signals, a snapshot restored with and without an accelerator, and the
+// signals, a snapshot restored with and without an accelerator, the
 // Python binding (nn/py/kwnn.py, test/nn/kwnn_test.py) on a Python that
 // test/nn/py-tree.sh fetches (Alpine's, mounted over 9p into the base
-// shell; skipped without it).
+// shell; skipped without it), and the library as other programs get it:
+// test/nn/app.c built here for each libc with the flags of the kw layer's
+// kwnn.pc and run in that libc's distro image (Debian: glibc, Alpine:
+// musl; each skipped without its image).
 //
 //   node --test test/nn.test.ts (pnpm test:nn runs test/nn-host.test.ts first)
 //   UNKERNEL_TEST_KERNEL=path ...        another bundle instead of vendor/build/bundle/unkernel.wasm
 //   UNKERNEL_TEST_PYTHON=dir ...         another Python tree than vendor/build/nn/py
-//   ZIG=path ...                         zig for the guest program (default: zig on PATH)
+//   UNKERNEL_TEST_LAYER=dir ...          another kw layer than vendor/build/initramfs/base-root/kw/layer
+//   UNKERNEL_TEST_DISTRO_DIR=dir ...     the distro images (alpine.erofs or .ext4, debian.erofs or .ext4) instead of vendor/build/distro
+//   ZIG=path ...                         zig for the guest programs (default: zig on PATH)
 import test, { after, before, describe } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -43,6 +48,17 @@ const noDriver = !hasDriver && "the kernel has no kwnn";
 
 const pyTree = path.resolve(process.env.UNKERNEL_TEST_PYTHON ?? path.join(root, "vendor/build/nn/py"));
 const noPython = !existsSync(path.join(pyTree, "lib/ld-musl-aarch64.so.1")) && `no Python tree in ${pyTree} (test/nn/py-tree.sh)`;
+
+// The kw layer as the base build staged it (its libkwnn, header and kwnn.pc), and the distro images to run programs built against it.
+const layer = path.resolve(process.env.UNKERNEL_TEST_LAYER ?? path.join(root, "vendor/build/initramfs/base-root/kw/layer"));
+const distroDir = path.resolve(process.env.UNKERNEL_TEST_DISTRO_DIR ?? path.join(root, "vendor/build/distro"));
+const image = (name: string) => [".erofs", ".ext4"].map((ext) => path.join(distroDir, name + ext)).find((f) => existsSync(f));
+/** A libc's distro: the zig target of its programs, and pkg-config's search path there, under the layer. */
+const LIBCS = [
+	{ libc: "glibc", distro: "debian", target: "aarch64-linux-gnu.2.36", pc: ["usr/lib/aarch64-linux-gnu/pkgconfig", "usr/lib/pkgconfig", "usr/share/pkgconfig"] },
+	{ libc: "musl", distro: "alpine", target: "aarch64-linux-musl", pc: ["usr/lib/pkgconfig", "usr/share/pkgconfig"] },
+];
+const noLayer = !testKernel && existsSync(path.join(layer, "usr/include/kwnn.h")) ? false : `no kw layer with libkwnn in ${layer} (kernel/build.sh base), or another kernel is tested`;
 
 const dir = mkdtempSync(path.join(tmpdir(), "kw-nn-test-"));
 const mounts = { "/mnt/nn": { fs: nodeFs(dir), readOnly: true } };
@@ -151,6 +167,37 @@ describe("kwnn", { skip: noDriver }, () => {
 			vm2.stop();
 		}
 	});
+
+	for (const c of LIBCS) {
+		const img = image(c.distro);
+		const skip = noLayer || (spawnSync("pkg-config", ["--version"]).status !== 0 && "no pkg-config on this host") || (!img && `no ${c.distro} image in ${distroDir} (kernel/build.sh distro ${c.distro}, or UNKERNEL_TEST_DISTRO_DIR)`);
+		test(`a program built against the layer's libkwnn runs in ${c.distro} (${c.libc})`, { skip, timeout: 600000 }, async (t) => {
+			// What `pkg-config --cflags --libs kwnn` says in that distro, with the layer as the sysroot of this build.
+			const pc = spawnSync("pkg-config", ["--cflags", "--libs", "kwnn"], { encoding: "utf8", env: { ...process.env, PKG_CONFIG_SYSROOT_DIR: layer, PKG_CONFIG_LIBDIR: c.pc.map((d) => path.join(layer, d)).join(":"), PKG_CONFIG_PATH: "" } });
+			assert.equal(pc.status, 0, `pkg-config: ${pc.stderr}`);
+			// (pkgconf puts the sysroot before the run path too, which is the guest's own)
+			const flags = pc.stdout.trim().split(/\s+/).map((f) => (f.startsWith("-Wl,-rpath,") ? f.replace(layer, "") : f));
+			t.diagnostic(`pkg-config --cflags --libs kwnn: ${flags.map((f) => f.replace(layer, "")).join(" ")}`);
+			const app = `app-${c.libc}`;
+			const cc = spawnSync(process.env.ZIG ?? "zig", ["cc", "-target", c.target, "-mcpu=generic", "-O2", "-o", path.join(dir, app), path.join(root, "test/nn/app.c"), ...flags], { encoding: "utf8" });
+			assert.equal(cc.status, 0, `building ${app}: ${cc.stderr}`);
+			const vm = await createKernel({ kernel: testKernel, distro: img, nn: { fake: true }, mounts, log: () => {} });
+			try {
+				await vm.nn!.ready;
+				await device(vm);
+				// As the image's user, with what its loader finds by itself.
+				const r = await vm.exec(`/mnt/nn/${app}`, []);
+				t.diagnostic(r.stdout);
+				assert.match(r.stdout, /^app: 7 passed, 0 failed$/m, r.stdout + r.stderr);
+				assert.equal(r.exitCode, 0);
+				const who = await vm.exec("sh", ["-c", "id -u; cat /usr/lib/kw-distro"]);
+				assert.equal(who.stdout, `1000\n${c.distro}\n`, who.stdout + who.stderr);
+				assert.equal(await trouble(vm), "");
+			} finally {
+				vm.stop();
+			}
+		});
+	}
 
 	test("waits interrupted by signals: every job runs once", { timeout: 600000 }, async (t) => {
 		const vm = await createKernel({ kernel: testKernel, nn: { fake: { delayMs: 8 } }, mounts, log: () => {} });

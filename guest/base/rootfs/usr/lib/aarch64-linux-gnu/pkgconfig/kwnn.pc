@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Karan Ganesan <hey@karanganesan.com>
+# libkwnn for glibc (Debian), where its pkg-config looks first:
+#   cc app.c $(pkg-config --cflags --libs kwnn)      (or just -lkwnn)
+
+prefix=/usr
+libdir=${prefix}/lib/aarch64-linux-gnu
+includedir=${prefix}/include
+
+Name: kwnn
+Description: The user-space driver of kwnn, a unkernel guest's neural network accelerator (the browser's WebNN)
+Version: 1.0.0
+Libs: -L${libdir} -lkwnn
+Cflags: -I${includedir}

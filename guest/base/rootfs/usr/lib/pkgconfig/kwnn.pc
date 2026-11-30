@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Karan Ganesan <hey@karanganesan.com>
+# libkwnn for musl (Alpine):
+#   cc app.c $(pkg-config --cflags --libs kwnn)
+# The library is outside the directories a glibc's ldconfig reads (on
+# Debian this file comes after the multiarch one), so the program is told
+# where it is.
+
+prefix=/usr
+libdir=${prefix}/lib/kw/musl
+includedir=${prefix}/include
+
+Name: kwnn
+Description: The user-space driver of kwnn, a unkernel guest's neural network accelerator (the browser's WebNN)
+Version: 1.0.0
+Libs: -L${libdir} -lkwnn -Wl,-rpath,${libdir}
+Cflags: -I${includedir}
