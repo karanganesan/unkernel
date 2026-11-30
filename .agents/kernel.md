@@ -328,6 +328,12 @@ Node's `node:wasi`.
 - While user code is busy, the kernel yields to the host every 20 ms.
   After idle and after a yield it sets the console bit itself when stdin is
   readable, for hosts that never write `wasm_host_irqs`.
+  - A driver whose host finishes work from its event loop (a promise:
+    kwnn's jobs) brackets it with `kw_host_work_begin()` and `_end()`
+    (asm/wasm.h, traps.c): while any is out, CPU 0 yields after an eighth
+    of the time since the last begin, between 250 us and the 20 ms, so a
+    short job is not held up by a busy guest and a long one costs few
+    yields.
 - Every slice end reads the monotonic clock (`clock_time_get`) before
   `wasm_poll_irqs`. Worker mode's shared transport (js.md) drains its input
   rings in that import and sets the IRQ bits there, so the kernel takes

@@ -801,7 +801,10 @@ them; nn.md has the design, the command stream and the user-space side.
   pages the host could write are marked dirty at the unpin.
 - A submit on the host's CPU reaps at once (no interrupt, no sleep for
   a job the host finished during the call), and a waiting task asks the
-  host once more before it sleeps. A wait that a signal or a park cycle
+  host once more before it sleeps. A job the host took is bracketed with
+  `kw_host_work_begin()` and `_end()` (kernel.md, IRQs and time): its end
+  is a promise on the host's thread, which a guest busy with something
+  else would otherwise hold up by 20 ms. A wait that a signal or a park cycle
   interrupts does not restart the submit: the ioctl returns 0 with
   status `-EINPROGRESS`, and `DRM_IOCTL_KWNN_WAIT` (restartable: its
   timeout is absolute) takes the job later. A job with

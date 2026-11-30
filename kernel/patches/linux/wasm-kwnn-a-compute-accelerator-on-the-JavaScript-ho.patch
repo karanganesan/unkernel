@@ -48,7 +48,11 @@ The host raises WASM_IRQ_NN (15) when it sets an event.
 
 A submit on the host's CPU reaps at once what the host finished during
 the call, and a task that waits first asks the host itself; otherwise
-it sleeps until the interrupt's reap. A wait that a signal or a park
+it sleeps until the interrupt's reap. The host finishes most jobs from
+its event loop, which runs only when the kernel yields to it: while a
+job is out the driver has the CPU do that sooner than every 20 ms
+(kw_host_work_begin()), or a guest busy with something else would hold
+every result up that long. A wait that a signal or a park
 cycle interrupts leaves the job as it is: the submit ioctl then
 returns with status -EINPROGRESS rather than restart, which would
 submit again.
@@ -66,9 +70,9 @@ WASM_IRQ_NN on CPU 0, whose handler hands it to the host.
 ---
  drivers/accel/Kconfig         |   13 +
  drivers/accel/Makefile        |    1 +
- drivers/accel/kwnn.c          | 1206 +++++++++++++++++++++++++++++++++
+ drivers/accel/kwnn.c          | 1218 +++++++++++++++++++++++++++++++++
  include/uapi/drm/kwnn_accel.h |  195 ++++++
- 4 files changed, 1415 insertions(+)
+ 4 files changed, 1427 insertions(+)
  create mode 100644 drivers/accel/kwnn.c
  create mode 100644 include/uapi/drm/kwnn_accel.h
 
@@ -108,7 +112,7 @@ diff --git a/drivers/accel/kwnn.c b/drivers/accel/kwnn.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/accel/kwnn.c
-@@ -0,0 +1,1206 @@
+@@ -0,0 +1,1218 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwnn: a compute accelerator on the JavaScript host's WebNN
@@ -155,7 +159,11 @@ new file mode 100644
 + *
 + * A submit on the host's CPU reaps at once what the host finished during
 + * the call, and a task that waits first asks the host itself, so such a
-+ * job costs no sleep; otherwise the task sleeps until the interrupt's reap. A wait that a signal (or a park cycle) interrupts
++ * job costs no sleep; otherwise the task sleeps until the interrupt's reap.
++ * The host finishes most jobs from its event loop (a promise), which runs
++ * only when the kernel yields to it: while a job is out the CPU does that
++ * sooner than usual (kw_host_work_begin()), or a guest that is busy with
++ * something else would hold every result up by 20 ms. A wait that a signal (or a park cycle) interrupts
 + * leaves the job as it is: the submit ioctl then returns with status
 + * -EINPROGRESS rather than restart, which would submit again.
 + *
@@ -316,6 +324,7 @@ new file mode 100644
 +	struct hlist_node hnode;	/* kwnn_hash while the host may still have it */
 +	struct kwnn_file *kf;		/* NULL once its file was closed */
 +	struct kwnn_event *event;	/* to send when done, or NULL */
++	bool at_host;			/* the host took it: kw_host_work_begin() was called for it */
 +	bool done;			/* the host has nothing of it any more */
 +	bool waiting;			/* a task waits for it and will take it */
 +	int status;
@@ -394,6 +403,8 @@ new file mode 100644
 +	job->status = status;
 +	job->reply_len = status ? 0 : min(reply_len, job->h.reply_max);
 +	job->done = true;
++	if (job->at_host)
++		kw_host_work_end();
 +	if (!job->kf) {
 +		/* Nobody waits for it: what it holds goes in process context. */
 +		list_add_tail(&job->node, &kwnn_dead);
@@ -421,8 +432,13 @@ new file mode 100644
 +	list_for_each_entry_safe(job, t, &kwnn_pending, pnode) {
 +		list_del_init(&job->pnode);
 +		err = wasm_driver_nn_submit(&job->h);
-+		if (err)
++		if (err) {
 +			kwnn_finish(job, err, 0);
++			continue;
++		}
++		/* Its end comes from the host's event loop: let a busy guest not hold it up. */
++		job->at_host = true;
++		kw_host_work_begin();
 +	}
 +	st = wasm_driver_nn_status();
 +	kwnn_host_attached = st & KWNN_ST_ATTACHED;

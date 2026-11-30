@@ -347,6 +347,12 @@ from run to run, so differences of a few percent mean nothing.
   cost`).
 - A buffer of the program's own memory was 2 to 26 runs of pages for 16
   MiB, one of the device's 1 (kernel/devices.md, kwnn).
+- **Beside a busy guest.** WebNN's promises resolve on the kernel's
+  thread, which yields to the host only every 20 ms while user code runs
+  (kernel.md, IRQs and time): with a shell loop spinning beside it, the
+  round trip was 20.3 ms and the 640x480 blur 40.9 ms, in every mode.
+  With the driver's `kw_host_work_begin()` (the CPU yields after an
+  eighth of a job's age, from 250 us on) they are 0.8 ms and 26.2 ms.
 
 ## Guest interfaces (read 2026-11-30)
 
@@ -449,6 +455,9 @@ sources.debian.org, pkgs.alpinelinux.org.
     status `-EINPROGRESS`, and the library waits with
     `DRM_IOCTL_KWNN_WAIT`. A submit on the host's CPU reaps at once what
     the host finished during the call, so such a job costs no sleep.
+    While a job is out the kernel yields to the host sooner than its 20
+    ms (`kw_host_work_begin()`, kernel.md), since the job's end comes
+    from the host's event loop.
   - A context is the open file (as ivpu's and rocket's): the host's
     `MLContext` and everything made on it die with the file, so a
     killed program leaks nothing in the browser.
@@ -870,12 +879,7 @@ Each ends with its check. 0 decides whether the rest is worth building.
   has a row of free 4 MiB blocks; on a guest that has run for long that
   was not measured. `CONTIG_ALLOC` (off: it needs CMA or memory
   hot-remove) would allocate such a range by moving pages.
-- **A busy guest.** WebNN's promises resolve on the kernel's thread,
-  which yields to the host every 20 ms while user code runs
-  (kernel.md, IRQs and time), so a job not waited for by a sleeping
-  task can end up to 20 ms late. Not measured; a worker of its own for
-  WebNN, completing through the shared interrupt word, would end that
-  in worker mode.
+
 
 ## References
 
