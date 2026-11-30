@@ -230,7 +230,7 @@ if (feature) {
 }
 if (st.cmd) show("cmd");
 if (r.stats) console.log(`   host: ${r.stats.opened} files, ${r.stats.jobs} jobs (${r.stats.failed} failed), ${r.stats.graphs} graphs built in ${r.stats.buildMs.toFixed(0)} ms, ${r.stats.dispatches} dispatches, refused: ${JSON.stringify(r.stats.refused)}` +
-	(r.stats.device ? `; buffers: ${r.stats.device.views} as views, ${r.stats.device.copies} copied (${r.stats.device.copyMs.toFixed(1)} ms), ${r.stats.device.segments} segments; ` +
+	(r.stats.device?.submitted ? `; buffers: ${r.stats.device.views} as views, ${r.stats.device.copies} copied (${r.stats.device.copyMs.toFixed(1)} ms), ${r.stats.device.segments} segments; ` +
 		`a job on average: ${(r.stats.device.submitMs / r.stats.device.submitted * 1000).toFixed(0)} us in the submit call, ${(r.stats.device.flightMs / r.stats.device.submitted * 1000).toFixed(0)} us until done, ${(r.stats.device.reapMs / r.stats.device.submitted * 1000).toFixed(0)} us until reaped` : ""));
 console.log(fails ? `${fails} FAILED` : "all passed");
 done(fails ? 1 : 0);

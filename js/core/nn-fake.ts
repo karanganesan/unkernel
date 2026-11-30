@@ -219,17 +219,21 @@ export class FakeContext implements MlContextLike {
 		this.stats.writes++;
 	}
 
-	readTensor(tensor: MlTensorLike): Promise<ArrayBuffer> {
+	readTensor(tensor: MlTensorLike, outputData?: ArrayBufferView): Promise<ArrayBuffer | undefined> {
 		this._alive();
 		const t = tensor as FakeTensor;
 		if (!(t instanceof FakeTensor) || t._context !== this || t._destroyed) return Promise.reject(new TypeError("Invalid tensor."));
 		if (!t.readable) return Promise.reject(new TypeError("The source tensor doesn't have read access."));
+		if (outputData && outputData.byteLength !== t._data.byteLength) return Promise.reject(new TypeError(`The output data size ${outputData.byteLength} doesn't match the tensor's ${t._data.byteLength}.`));
 		// The bytes as they are after everything asked before this call.
 		const copy = (t._data.buffer as ArrayBuffer).slice(0);
 		this.stats.reads++;
 		return this._later(() => {
 			this._alive();
-			return copy;
+			if (!outputData) return copy;
+			// Into the caller's buffer, when the promise resolves, as a browser writes it.
+			new Uint8Array(outputData.buffer, outputData.byteOffset, outputData.byteLength).set(new Uint8Array(copy));
+			return undefined;
 		});
 	}
 

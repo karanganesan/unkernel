@@ -10,7 +10,8 @@
  *   nntest ioctl [CPU]   the ioctls one by one: what they refuse, jobs not
  *                        waited for, replies that do not fit, buffers that
  *                        start and end inside pages, read-only memory,
- *                        files closed with jobs in flight, events. Pinned
+ *                        buffer objects, files closed with jobs in
+ *                        flight, events. Pinned
  *                        to CPU if given (on SMP another CPU than 0 hands
  *                        its jobs to CPU 0)
  *   nntest signal        waits interrupted by a timer's signal: every job
@@ -18,6 +19,8 @@
  *   nntest park OUT      holds a context and computes every 20 ms; when
  *                        that fails (a restored snapshot) it writes the
  *                        error and whether a new context works to OUT
+ *   nntest cost          what a job that does nothing costs, without buffers
+ *                        and with two of each kind and size (not a check)
  *   nntest pin CPU CMD [ARG...]
  *                        run CMD on CPU (the base's busybox has no taskset)
  *
@@ -167,9 +170,9 @@ static int ioctl_main(void)
 	buf = (struct drm_kwnn_buf){ .ptr = (uintptr_t)reply, .size = 16 };
 	r = submit(fd, &s, ctx, &buf, 1, reply, 4096, 0);
 	CHECK("submit: a buffer neither read nor written", r < 0 && errno == EINVAL, "r %d", r);
-	buf = (struct drm_kwnn_buf){ .ptr = (uintptr_t)reply, .size = 16, .flags = DRM_KWNN_BUF_READ, .handle = 1 };
+	buf = (struct drm_kwnn_buf){ .ptr = 0, .size = 16, .flags = DRM_KWNN_BUF_READ, .handle = 12345 };
 	r = submit(fd, &s, ctx, &buf, 1, reply, 4096, 0);
-	CHECK("submit: a buffer with a handle", r < 0 && errno == EINVAL, "r %d", r);
+	CHECK("submit: a buffer of an object that is not", r < 0 && errno == ENOENT, "r %d", r);
 	buf = (struct drm_kwnn_buf){ .ptr = 4096, .size = 8192, .flags = DRM_KWNN_BUF_READ };
 	r = submit(fd, &s, ctx, &buf, 1, reply, 4096, 0);
 	CHECK("submit: a buffer that is not memory", r < 0 && errno == EFAULT, "r %d", r);
@@ -231,6 +234,93 @@ static int ioctl_main(void)
 		same = same && y[i] == 0;
 	CHECK("pages never written (the zero page, many times)", !r && same, "r %d same %d", r, same);
 	io[0].ptr = (uintptr_t)x;
+
+	// Buffer objects: the device's memory, mapped, named in jobs by handle and offset.
+	struct drm_kwnn_bo_create bc = { .size = 0 };
+	CHECK("object: no size", ioctl(fd, DRM_IOCTL_KWNN_BO_CREATE, &bc) < 0 && errno == EINVAL, "taken");
+	bc = (struct drm_kwnn_bo_create){ .size = 4096, .flags = 1 };
+	CHECK("object: an unknown flag", ioctl(fd, DRM_IOCTL_KWNN_BO_CREATE, &bc) < 0 && errno == EINVAL, "taken");
+	bc = (struct drm_kwnn_bo_create){ .size = (2ull << 30) };
+	CHECK("object: more than the device gives", ioctl(fd, DRM_IOCTL_KWNN_BO_CREATE, &bc) < 0 && errno == EINVAL, "taken");
+	bc = (struct drm_kwnn_bo_create){ .size = 15 * 4096 + 1 };
+	r = ioctl(fd, DRM_IOCTL_KWNN_BO_CREATE, &bc);
+	CHECK("object: made, in whole pages", !r && bc.handle && bc.size == 16 * 4096, "r %d handle %u size %llu", r, bc.handle, (unsigned long long)bc.size);
+	struct drm_kwnn_bo_mmap_offset mo = { .handle = bc.handle + 99 };
+	CHECK("object: the offset of one that is not", ioctl(fd, DRM_IOCTL_KWNN_BO_MMAP_OFFSET, &mo) < 0 && errno == ENOENT, "taken");
+	mo = (struct drm_kwnn_bo_mmap_offset){ .handle = bc.handle };
+	r = ioctl(fd, DRM_IOCTL_KWNN_BO_MMAP_OFFSET, &mo);
+	CHECK("object: its offset", !r && mo.offset, "r %d", r);
+	CHECK("object: no private mapping", mmap(NULL, bc.size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, mo.offset) == MAP_FAILED && errno == EINVAL, "mapped");
+	int8_t *bo = mmap(NULL, bc.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, mo.offset);
+	same = bo != MAP_FAILED;
+	for (unsigned i = 0; same && i < bc.size; i++)
+		same = bo[i] == 0;
+	CHECK("object: mapped, zeroed", same, "not");
+	if (bo == MAP_FAILED)
+		return 1;
+	// The same graph, the input and the output two ranges of the object that start and end inside pages.
+	enum { IN_AT = 777, OUT_AT = 8 * 4096 + 4000 };
+	memset(bo, 0x66, bc.size);
+	for (int i = 0; i < N; i++)
+		bo[IN_AT + i] = (int8_t)(i % 100);
+	struct drm_kwnn_buf bio[2] = {
+		{ .ptr = IN_AT, .size = N, .flags = DRM_KWNN_BUF_READ, .handle = bc.handle },
+		{ .ptr = OUT_AT, .size = N, .flags = DRM_KWNN_BUF_WRITE, .handle = bc.handle },
+	};
+	r = run(fd, compute, bio, 2, reply, 4096);
+	same = 1;
+	for (int i = 0; i < N; i++)
+		same = same && bo[OUT_AT + i] == -(int8_t)(i % 100);
+	CHECK("object: ranges of it as a job's buffers", !r && same && bo[OUT_AT - 1] == 0x66 && bo[OUT_AT + N] == 0x66, "r %d same %d: %.100s", r, same, reply);
+	// One buffer in the object, the other the program's own.
+	bio[1] = (struct drm_kwnn_buf){ .ptr = (uintptr_t)y, .size = N, .flags = DRM_KWNN_BUF_WRITE };
+	memset(out, 0x55, 16 * 4096);
+	r = run(fd, compute, bio, 2, reply, 4096);
+	CHECK("object: with the program's memory in one job", !r && y[7] == -7 && y[N - 1] == -(int8_t)((N - 1) % 100) && y[N] == 0x55, "r %d", r);
+	bio[1] = (struct drm_kwnn_buf){ .ptr = bc.size - N + 1, .size = N, .flags = DRM_KWNN_BUF_WRITE, .handle = bc.handle };
+	r = submit(fd, &s, compute, bio, 2, reply, 4096, 0);
+	CHECK("object: a range past its end", r < 0 && errno == EINVAL, "r %d", r);
+	bio[1] = (struct drm_kwnn_buf){ .ptr = OUT_AT, .size = N, .flags = DRM_KWNN_BUF_WRITE, .handle = bc.handle };
+	r = submit(fd2, &s, compute, bio, 2, reply, 4096, 0);
+	CHECK("object: not another file's", r < 0 && errno == ENOENT, "r %d", r);
+	// A job takes the object with it: the handle closed and the mapping gone while it runs.
+	struct drm_kwnn_bo_create bc2 = { .size = 16 * 4096 };
+	r = ioctl(fd, DRM_IOCTL_KWNN_BO_CREATE, &bc2);
+	bio[1].handle = bc2.handle;
+	r = r || submit(fd, &s, compute, bio, 2, NULL, 4096, 0);
+	struct drm_gem_close gc = { .handle = bc2.handle };
+	r = r || ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
+	r = r || wait_job(fd, &w, s.job, reply, 4096, -1) || w.status;
+	CHECK("object: closed while a job fills it", !r, "r %d status %d", r, w.status);
+	bio[1].handle = bc2.handle;
+	r = submit(fd, &s, compute, bio, 2, reply, 4096, 0);
+	CHECK("object: gone with its handle", r < 0 && errno == ENOENT, "r %d", r);
+	// Its memory stays while it is mapped, whatever became of the handle.
+	gc.handle = bc.handle;
+	r = ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
+	CHECK("object: mapped after its handle was closed", !r && bo[OUT_AT + 9] == -9, "r %d", r);
+	munmap(bo, bc.size);
+	// A large one: in blocks of 4 MiB, sorted, the bytes in their order.
+	enum { BIG = 9 << 20 };
+	struct drm_kwnn_bo_create big = { .size = 2 * BIG };
+	r = ioctl(fd, DRM_IOCTL_KWNN_BO_CREATE, &big);
+	mo = (struct drm_kwnn_bo_mmap_offset){ .handle = big.handle };
+	r = r || ioctl(fd, DRM_IOCTL_KWNN_BO_MMAP_OFFSET, &mo);
+	uint8_t *bb = r ? MAP_FAILED : mmap(NULL, big.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, mo.offset);
+	CHECK("object: 18 MiB", !r && bb != MAP_FAILED, "r %d", r);
+	if (bb != MAP_FAILED) {
+		snprintf(cmd, sizeof(cmd),
+			 "[{\"op\":\"builder\",\"id\":11},{\"op\":\"input\",\"b\":11,\"id\":12,\"name\":\"x\",\"desc\":{\"dataType\":\"uint8\",\"shape\":[%d]}},"
+			 "{\"op\":\"call\",\"b\":11,\"id\":13,\"name\":\"identity\",\"args\":[{\"$\":12}]},{\"op\":\"build\",\"b\":11,\"id\":14,\"outputs\":{\"y\":13}}]", BIG);
+		r = run(fd, cmd, NULL, 0, reply, sizeof(reply));
+		for (unsigned i = 0; i < BIG; i++)
+			bb[i] = (uint8_t)(i * 2654435761u >> 24);
+		bio[0] = (struct drm_kwnn_buf){ .ptr = 0, .size = BIG, .flags = DRM_KWNN_BUF_READ, .handle = big.handle };
+		bio[1] = (struct drm_kwnn_buf){ .ptr = BIG, .size = BIG, .flags = DRM_KWNN_BUF_WRITE, .handle = big.handle };
+		r = r || run(fd, "[{\"op\":\"compute\",\"graph\":14,\"inputs\":{\"x\":0},\"outputs\":{\"y\":1}}]", bio, 2, reply, 4096);
+		CHECK("object: 9 MiB through it and back", !r && !memcmp(bb, bb + BIG, BIG), "r %d: %.100s", r, reply);
+		munmap(bb, big.size);
+	}
 
 	// Sixteen jobs at once with events; each event names a job, each job is taken once.
 	enum { JOBS = 16 };
@@ -344,6 +434,49 @@ static int signal_main(void)
 	return failures ? 1 : 0;
 }
 
+// What a job costs in the kernel and the host's submit call: jobs that do nothing, with buffers of each kind.
+static int cost_main(void)
+{
+	static char reply[1 << 20];
+	enum { RUNS = 2000 };
+	int fd = open_device();
+	const char *nothing = "[{\"op\":\"destroy\",\"ids\":[]}]";
+
+	if (fd < 0 || run(fd, "[{\"op\":\"context\"}]", NULL, 0, reply, sizeof(reply))) {
+		printf("no device\n");
+		return 1;
+	}
+	struct drm_kwnn_bo_create bc = { .size = 32 << 20 };
+	struct drm_kwnn_bo_mmap_offset mo = { 0 };
+	if (ioctl(fd, DRM_IOCTL_KWNN_BO_CREATE, &bc))
+		return 1;
+	mo.handle = bc.handle;
+	ioctl(fd, DRM_IOCTL_KWNN_BO_MMAP_OFFSET, &mo);
+	char *bo = mmap(NULL, bc.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, mo.offset);
+	char *mem = mmap(NULL, 32 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (bo == MAP_FAILED || mem == MAP_FAILED)
+		return 1;
+	memset(mem, 1, 32 << 20);
+	for (int kind = 0; kind < 2; kind++) {
+		for (unsigned size = 0; size <= 16 << 20; size = size ? size * 16 : 4096) {
+			struct drm_kwnn_buf bufs[2] = {
+				{ .ptr = kind ? 0 : (uintptr_t)mem, .size = size, .flags = DRM_KWNN_BUF_READ, .handle = kind ? bc.handle : 0 },
+				{ .ptr = kind ? 16 << 20 : (uintptr_t)mem + (16 << 20), .size = size, .flags = DRM_KWNN_BUF_WRITE, .handle = kind ? bc.handle : 0 },
+			};
+			int runs = size > 1 << 20 ? RUNS / 10 : RUNS;
+			int64_t t0 = now_ns();
+
+			if (!size && kind)
+				continue;
+			for (int i = 0; i < runs; i++)
+				if (run(fd, nothing, bufs, size ? 2 : 0, reply, 256))
+					return 1;
+			printf("%-22s %8u bytes each: %7.1f us a job\n", !size ? "no buffers" : kind ? "2 of the device's" : "2 of the program's", size, (now_ns() - t0) / 1e3 / runs);
+		}
+	}
+	return 0;
+}
+
 static int park_main(const char *out_path)
 {
 	char err[512];
@@ -421,6 +554,8 @@ int main(int argc, char **argv)
 		return signal_main();
 	if (argc == 3 && !strcmp(argv[1], "park"))
 		return park_main(argv[2]);
-	fprintf(stderr, "usage: nntest ioctl [CPU] | signal | park OUT | pin CPU CMD [ARG...]\n");
+	if (argc == 2 && !strcmp(argv[1], "cost"))
+		return cost_main();
+	fprintf(stderr, "usage: nntest ioctl [CPU] | signal | park OUT | cost | pin CPU CMD [ARG...]\n");
 	return 2;
 }

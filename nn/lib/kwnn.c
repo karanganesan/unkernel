@@ -16,6 +16,12 @@
 // is copied into the job, a large one goes at once, as a buffer of a job
 // that carries what had collected before it.
 //
+// A job's buffers are the caller's memory as it is: the kernel pins its
+// pages for the job. Memory from kwnn_alloc() is a buffer object of the
+// device, mapped: jobs name it by handle, nothing is pinned for them, and
+// its pages are adjacent wherever the device could have them, which the
+// host reads and fills in place.
+//
 //   KWNN_DEVICE   the device file (default: the first /dev/accel/accel*
 //                 whose driver is kwnn)
 //   KWNN_OPTIONS  MLContextOptions (JSON) for kwnn_open(NULL)
@@ -34,6 +40,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 
 #include "kwnn_accel.h"
 
@@ -408,6 +415,13 @@ struct kwnn_type {
 	unsigned bits;
 };
 
+// Memory of the device (kwnn_alloc()): a buffer object, mapped.
+struct kwnn_region {
+	char *base;
+	size_t size;
+	uint32_t handle;
+};
+
 struct kwnn {
 	int fd;
 	int debug;
@@ -420,6 +434,8 @@ struct kwnn {
 	unsigned nops;
 	struct kwnn_type *types;
 	unsigned ntypes;
+	struct kwnn_region *regions;
+	unsigned nregions;
 	unsigned next_id;
 	struct drm_kwnn_info info;
 	char *reply;
@@ -476,6 +492,63 @@ static int find_device(char *path, size_t pathlen)
 			break;
 	}
 	return err;
+}
+
+// A job's buffer for @size bytes at @data: by handle where they lie in the device's memory.
+static struct drm_kwnn_buf make_buf(const kwnn *nn, const void *data, size_t size, unsigned flags)
+{
+	const char *p = data;
+
+	for (unsigned i = 0; i < nn->nregions; i++) {
+		const struct kwnn_region *r = &nn->regions[i];
+		if (p >= r->base && p + size <= r->base + r->size)
+			return (struct drm_kwnn_buf){ .ptr = p - r->base, .size = size, .flags = flags, .handle = r->handle };
+	}
+	return (struct drm_kwnn_buf){ .ptr = (uintptr_t)data, .size = size, .flags = flags };
+}
+
+void *kwnn_alloc(kwnn *nn, size_t size)
+{
+	struct drm_kwnn_bo_create create = { .size = size };
+	struct drm_kwnn_bo_mmap_offset at = { 0 };
+	struct drm_gem_close gone = { 0 };
+	struct kwnn_region *r;
+	void *p = MAP_FAILED;
+
+	if (!size || ioctl(nn->fd, DRM_IOCTL_KWNN_BO_CREATE, &create) < 0) {
+		set_error(nn, "device memory: %s", size ? strerror(errno) : "no size");
+		return NULL;
+	}
+	gone.handle = at.handle = create.handle;
+	r = realloc(nn->regions, (nn->nregions + 1) * sizeof(*r));
+	if (r) {
+		nn->regions = r;
+		if (!ioctl(nn->fd, DRM_IOCTL_KWNN_BO_MMAP_OFFSET, &at))
+			p = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, nn->fd, at.offset);
+	}
+	if (p == MAP_FAILED) {
+		set_error(nn, "device memory: %s", r ? strerror(errno) : "out of memory");
+		ioctl(nn->fd, DRM_IOCTL_GEM_CLOSE, &gone);
+		return NULL;
+	}
+	nn->regions[nn->nregions++] = (struct kwnn_region){ .base = p, .size = create.size, .handle = create.handle };
+	return p;
+}
+
+void kwnn_free(kwnn *nn, void *memory)
+{
+	for (unsigned i = 0; memory && i < nn->nregions; i++) {
+		struct kwnn_region *r = &nn->regions[i];
+		struct drm_gem_close gone = { .handle = r->handle };
+
+		if (r->base != memory)
+			continue;
+		// (a job that still has it keeps the memory itself alive)
+		munmap(r->base, r->size);
+		ioctl(nn->fd, DRM_IOCTL_GEM_CLOSE, &gone);
+		*r = nn->regions[--nn->nregions];
+		return;
+	}
 }
 
 int kwnn_available(char *path, size_t pathlen)
@@ -739,6 +812,9 @@ void kwnn_close(kwnn *nn)
 {
 	if (!nn)
 		return;
+	for (unsigned i = 0; i < nn->nregions; i++)
+		munmap(nn->regions[i].base, nn->regions[i].size);
+	free(nn->regions);
 	if (nn->fd >= 0)
 		close(nn->fd);
 	for (unsigned i = 0; i < nn->nops; i++)
@@ -916,7 +992,7 @@ static int builder_buf(kwnn_builder *b, const void *data, size_t size, int copy)
 		b->copies[b->ncopies++] = p;
 		data = p;
 	}
-	b->bufs[b->nbufs] = (struct drm_kwnn_buf){ .ptr = (uintptr_t)data, .size = size, .flags = DRM_KWNN_BUF_READ };
+	b->bufs[b->nbufs] = make_buf(b->nn, data, size, DRM_KWNN_BUF_READ);
 	return b->nbufs++;
 oom:
 	set_error(b->nn, "out of memory");
@@ -1376,9 +1452,9 @@ static int compute_job(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin
 		g->capbufs = n;
 	}
 	for (unsigned i = 0; i < nin; i++)
-		g->bufs[i] = (struct drm_kwnn_buf){ .ptr = (uintptr_t)inputs[i].data, .size = inputs[i].size, .flags = DRM_KWNN_BUF_READ };
+		g->bufs[i] = make_buf(g->nn, inputs[i].data, inputs[i].size, DRM_KWNN_BUF_READ);
 	for (unsigned i = 0; i < nout; i++)
-		g->bufs[nin + i] = (struct drm_kwnn_buf){ .ptr = (uintptr_t)outputs[i].data, .size = outputs[i].size, .flags = DRM_KWNN_BUF_WRITE };
+		g->bufs[nin + i] = make_buf(g->nn, outputs[i].data, outputs[i].size, DRM_KWNN_BUF_WRITE);
 	struct sbuf *s = &g->cmd;
 	s->n = 0;
 	sb_printf(s, "[{\"op\":\"compute\",\"graph\":%u,\"inputs\":{", g->id);
@@ -1521,7 +1597,7 @@ size_t kwnn_tensor_size(const kwnn_tensor *t)
 
 static int tensor_io(kwnn_tensor *t, const char *op, void *data, size_t size, unsigned flags)
 {
-	struct drm_kwnn_buf buf = { .ptr = (uintptr_t)data, .size = size, .flags = flags };
+	struct drm_kwnn_buf buf = make_buf(t->nn, data, size, flags);
 	char cmd[80];
 	int n = snprintf(cmd, sizeof(cmd), "[{\"op\":\"%s\",\"tensor\":%u,\"buf\":0}]", op, t->id);
 

@@ -364,7 +364,7 @@ test("nn: buffers of several segments are gathered and scattered", async () => {
 		assert.equal(m.dev.stats.copies - before.copies, 2);
 		const one = await m.run(1, [{ op: "compute", graph: 4, inputs: { x: 0 }, outputs: { y: 1 } }], [{ read: x }, { write: n * 4 }]);
 		assert.deepEqual(asF32(one.bytes(1)), [...x].map((v) => -v));
-		assert.equal(m.dev.stats.views, before.views + 1, "one segment is a view on the guest's memory");
+		assert.equal(m.dev.stats.views, before.views + 2, "one segment is a view on the guest's memory, to read and as the read's destination");
 		assert.equal(m.dev.stats.copies - before.copies, 2);
 	}
 });
@@ -441,6 +441,24 @@ test("nn: what the guest gets wrong, and what the browser refuses", async () => 
 	]), /another builder/);
 });
 
+test("nn: operands by a base id, for a caller that cannot know how many an operation gives", async () => {
+	const m = machine();
+	await m.context();
+	const r = await m.run(1, [
+		{ op: "builder", id: 1 },
+		{ op: "input", b: 1, id: 2, name: "x", desc: { dataType: "float32", shape: [6] } },
+		{ op: "call", b: 1, base: 10, name: "split", args: [$(2), [1, 2, 3]] },
+		{ op: "call", b: 1, base: 20, name: "neg", args: [$(12)] },
+		{ op: "build", b: 1, id: 30, outputs: { a: 10, c: 20 } },
+		{ op: "compute", graph: 30, inputs: { x: 0 }, outputs: { a: 1, c: 2 } },
+	], [{ read: f32(1, 2, 3, 4, 5, 6) }, { write: 4 }, { write: 12 }]);
+	assert.deepEqual(r.ok[0], { list: true, operands: [{ dataType: "float32", shape: [1] }, { dataType: "float32", shape: [2] }, { dataType: "float32", shape: [3] }] });
+	assert.deepEqual(r.ok[1], { list: false, operands: [{ dataType: "float32", shape: [3] }] });
+	assert.deepEqual([asF32(r.bytes(1)), asF32(r.bytes(2))], [[1], [-4, -5, -6]]);
+	// An id of the row that is taken fails the call.
+	await assert.rejects(m.run(1, [{ op: "builder", id: 1 }, { op: "input", b: 1, id: 2, name: "x", desc: { dataType: "float32", shape: [6] } }, { op: "input", b: 1, id: 11, name: "y", desc: { dataType: "float32", shape: [1] } }, { op: "call", b: 1, base: 10, name: "split", args: [$(2), 3] }]), /id 11 is taken/);
+});
+
 test("nn: numbers JSON cannot carry", async () => {
 	const m = machine();
 	await m.context();
@@ -513,7 +531,7 @@ test("nn: a reply that does not fit says how much room it needs", async () => {
 	assert.equal((r.ok[0] as { preferredInputLayout: string }).preferredInputLayout, "nhwc");
 });
 
-test("nn: a closed file's jobs write nothing more", async () => {
+test("nn: a closed file's jobs end, each once, and only when nothing writes their buffers", async () => {
 	const m = machine({ fake: { delayMs: 5 } });
 	await m.context();
 	await m.run(1, [
@@ -522,21 +540,64 @@ test("nn: a closed file's jobs write nothing more", async () => {
 		{ op: "call", b: 1, id: 3, name: "neg", args: [$(2)] },
 		{ op: "build", b: 1, id: 4, outputs: { y: 3 } },
 	]);
-	const j = m.submit(1, [{ op: "compute", graph: 4, inputs: { x: 0 }, outputs: { y: 1 } }], [{ read: f32(1, 2) }, { write: 8 }]);
-	const queued = m.submit(1, [{ op: "compute", graph: 4, inputs: { x: 0 }, outputs: { y: 1 } }], [{ read: f32(3, 4) }, { write: 8 }]);
-	assert.equal(m.dev.inFlight, 2);
+	// (the graph's own tensors are made at its first compute: after it, a compute's read goes out during the submit)
+	await m.run(1, [{ op: "compute", graph: 4, inputs: { x: 0 }, outputs: { y: 1 } }], [{ read: f32(0, 0) }, { write: 8 }]);
+	const fake = m.ml.contexts.at(-1) as FakeContext, reads = fake.stats.reads;
+	// One job whose read the browser is writing into the guest's memory itself, one read through a spare buffer, one that waits.
+	const direct = m.submit(1, [{ op: "compute", graph: 4, inputs: { x: 0 }, outputs: { y: 1 } }], [{ read: f32(1, 2) }, { write: 8 }]);
+	const spare = m.submit(1, [{ op: "compute", graph: 4, inputs: { x: 0 }, outputs: { y: 1 } }], [{ read: f32(3, 4) }, { write: 8, segs: [4, 4] }]);
+	const queued = m.submit(1, [{ op: "tensor", id: 9, desc: { dataType: "float32", shape: [1] } }, { op: "limits" }]);
+	assert.equal(m.dev.inFlight, 3);
 	m.k.wasm_driver_nn_close(1);
+	// The kernel still holds the first one's pages: it is not handed back while its read is out.
+	assert.equal(m.dev.inFlight, 1);
+	assert.deepEqual([(await m.done(spare)).status, (await m.done(queued)).status], [-125, -125]);
+	assert.equal((await m.done(direct)).status, -125);
 	assert.equal(m.dev.inFlight, 0);
-	assert.equal(m.dev.stats.dropped, 2);
-	await sleep(40);
-	assert.equal(m.reap(), 0, "nothing to reap for a closed file");
-	assert.ok(j.bytes(1).every((b) => b === 0xa5) && queued.bytes(1).every((b) => b === 0xa5), "the buffers are as they were");
+	assert.equal(m.dev.stats.aborted, 3);
+	assert.equal(m.dev.stats.completed, m.dev.stats.submitted);
+	assert.equal(fake.stats.reads - reads, 2, "both reads had been asked of the browser");
+	await sleep(30);
+	assert.equal(m.reap(), 0, "each job was reaped once");
+	// (the context was destroyed with the file, so its reads were rejected and wrote nothing)
+	assert.ok(direct.bytes(1).every((b) => b === 0xa5) && spare.bytes(1).every((b) => b === 0xa5), "the buffers are as they were");
 	assert.deepEqual(m.host.contexts, []);
 	assert.throws(() => m.submit(1, [{ op: "limits" }]), { errno: ENODEV });
 	// The id is free for the next file.
 	assert.equal(m.k.wasm_driver_nn_open(1), 0);
 	await m.run(1, [{ op: "context" }]);
 	await assert.rejects(m.run(1, [{ op: "compute", graph: 4, inputs: {}, outputs: {} }]), /no graph 4/);
+});
+
+test("nn: a tensor read goes straight into the guest's memory, or through a spare buffer", async () => {
+	const m = machine({ fake: { delayMs: 2 } });
+	await m.context();
+	const n = 3000;
+	await m.run(1, [
+		{ op: "builder", id: 1 },
+		{ op: "input", b: 1, id: 2, name: "x", desc: { dataType: "uint8", shape: [n] } },
+		{ op: "call", b: 1, id: 3, name: "identity", args: [$(2)] },
+		{ op: "build", b: 1, id: 4, outputs: { y: 3 } },
+	]);
+	const x = new Uint8Array(n).map((_v, i) => i * 7);
+	await m.run(1, [{ op: "compute", graph: 4, inputs: { x: 0 }, outputs: { y: 1 } }], [{ read: x }, { write: n }]);
+	const before = { ...m.dev.stats };
+	// Six jobs at once, their reads out together: each lands in its own buffer.
+	const jobs = [];
+	for (let i = 0; i < 6; i++) jobs.push(m.submit(1, [{ op: "compute", graph: 4, inputs: { x: 0 }, outputs: { y: 1 } }], [{ read: x.map((v) => v + i) }, { write: n, segs: i & 1 ? [1000, 2000] : undefined }]));
+	assert.equal(jobs.filter((j) => m.dev.inFlight && j).length, 6);
+	for (const [i, j] of jobs.entries()) {
+		assert.equal((await m.done(j)).status, 0);
+		assert.deepEqual(j.bytes(1), x.map((v) => v + i));
+	}
+	// Three reads were the browser's own writes into the guest's memory (with the six inputs: nine views), three were scattered.
+	assert.deepEqual([m.dev.stats.views - before.views, m.dev.stats.copies - before.copies], [9, 3]);
+	assert.equal(m.host.stats.tensorBytesOut, 7 * n);
+	// A read that fails is the job's error, and the job ends once.
+	const bad = m.submit(1, [{ op: "tensor", id: 7, desc: { dataType: "uint8", shape: [n] } }, { op: "read", tensor: 7, buf: 0 }], [{ write: n }]);
+	const d = await m.done(bad);
+	assert.deepEqual([d.status, d.reply?.error?.op, d.reply?.error?.name], [0, "read", "TypeError"]);
+	assert.equal(m.dev.inFlight, 0);
 });
 
 test("nn: a lost context fails its file and the device is probed again", async () => {

@@ -100,8 +100,20 @@ int kwnn_has_operation(const kwnn *nn, const char *name);
 unsigned kwnn_type_bits(const kwnn *nn, const char *type);
 /* The bytes a tensor of @desc takes, 0 for a type without a size here. */
 size_t kwnn_desc_size(const kwnn *nn, const struct kwnn_desc *desc);
-/* The file descriptor, for poll() with kwnn_dispatch_async(). */
+/* The file descriptor, for poll() with kwnn_compute_async(). */
 int kwnn_fd(const kwnn *nn);
+
+/*
+ * Memory of the device for tensor data: @size bytes, zeroed, in adjacent
+ * pages wherever the device can have them. It is used like any memory
+ * (kwnn_compute(), kwnn_tensor_write() and _read() take any range of it),
+ * and data in it crosses to the browser and back in place: no copy in the
+ * guest, nothing pinned for each job. Other memory works everywhere too,
+ * a little slower. NULL on failure.
+ */
+void *kwnn_alloc(kwnn *nn, size_t size);
+/* Give it back. What a job not yet done uses of it stays until the job is. */
+void kwnn_free(kwnn *nn, void *memory);
 
 /* MLGraphBuilder. */
 kwnn_builder *kwnn_builder_new(kwnn *nn);
@@ -152,8 +164,9 @@ double kwnn_graph_build_ms(const kwnn_graph *g);
 
 /*
  * One inference: write the inputs, dispatch, read the outputs, in one
- * job. The memory goes to the browser and comes back without a copy in
- * the guest. Inputs left out keep what they held.
+ * job. The data goes to the browser from where it lies and comes back
+ * to where it is wanted (fastest for kwnn_alloc()'s memory). Inputs left
+ * out keep what they held.
  */
 int kwnn_compute(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin, const struct kwnn_io *outputs, unsigned nout);
 

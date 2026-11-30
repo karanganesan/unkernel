@@ -32,11 +32,16 @@
 // when their message runs, which is inside the submit import unless an
 // earlier message is still waiting on a promise; WebNN copies at those
 // calls. A buffer of one segment goes to WebNN as a view, with no copy
-// here; one of several is gathered first. WRITE buffers (tensor reads) are
-// filled when the read resolves, if the job's file is still open: the
-// kernel holds every buffer's pages from the submit until it has reaped
-// the job or closed the file, and close() here forgets the file's jobs
-// before it returns.
+// here; one of several is gathered first. A WRITE buffer (a tensor read)
+// of one segment is the read's own destination: the browser writes the
+// tensor's bytes into the guest's memory itself (readTensor()'s
+// outputData), with no copy and no buffer here; one of several is read
+// into a spare buffer and scattered. The kernel holds every buffer's
+// pages from the submit until it has reaped the job, also after the job's
+// file was closed or the device went, and this side completes every job
+// it took exactly once, and only once nothing is writing its buffers
+// any more: that is the whole rule that keeps the browser's late writes
+// off memory the guest has given to something else.
 //
 // Snapshots keep nothing: a restored kernel's driver fails what was in
 // flight and takes the attach state from this (new) host.
@@ -45,6 +50,10 @@ import type { FakeMlOptions } from "./nn-fake.ts";
 
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
+
+/** Spare buffers kept for tensor reads into buffers of several segments, and their bytes in all. */
+const SPARE_MAX = 4;
+const SPARE_MAX_BYTES = 64 << 20;
 
 /** IRQ bit for the accelerator (WASM_IRQ_NN). */
 export const IRQ_NN = 15;
@@ -74,7 +83,7 @@ export const NN_MAX_CMD = 4 << 20;
 export const NN_MAX_BUFS = 4096;
 export const NN_MAX_REPLY = 1 << 20;
 
-const ENODEV = 19, EINVAL = 22, EIO = 5, EBUSY = 16, EPROTO = 71;
+const ENODEV = 19, EINVAL = 22, EIO = 5, EBUSY = 16, EPROTO = 71, ECANCELED = 125;
 
 // ---------------------------------------------------------------------------
 // WebNN, as far as this file uses it (the SDK's TypeScript has no WebNN types).
@@ -95,7 +104,8 @@ export interface MlContextLike {
 	createTensor(desc: object): Promise<MlTensorLike>;
 	createConstantTensor?(desc: object, data: ArrayBufferView): Promise<MlTensorLike>;
 	writeTensor(tensor: MlTensorLike, data: ArrayBufferView): void;
-	readTensor(tensor: MlTensorLike): Promise<ArrayBuffer>;
+	/** With `outputData` the bytes go there, when the promise resolves. */
+	readTensor(tensor: MlTensorLike, outputData?: ArrayBufferView): Promise<ArrayBuffer | undefined | void>;
 	dispatch(graph: MlGraphLike, inputs: Record<string, MlTensorLike>, outputs: Record<string, MlTensorLike>): void;
 	destroy(): void;
 	readonly lost?: Promise<{ message?: string } | undefined>;
@@ -131,8 +141,12 @@ export interface NnJob {
 	bufs: NnBuf[];
 	replyAt: number;
 	replyMax: number;
-	/** False once the kernel reaped it, or its file closed: guest memory is not touched for it any more. */
+	/** False once it was completed: nothing of it is written or run any more. */
 	alive: boolean;
+	/** Reads the browser itself is still writing into its buffers. */
+	direct: number;
+	/** The status to complete it with once `direct` is 0 (abort()), or undefined. */
+	aborted: number | undefined;
 	/** When the submit import returned (performance.now()). */
 	at: number;
 }
@@ -141,20 +155,20 @@ export interface NnJob {
 export interface NnEnd {
 	/** A file was opened: 0, or a negative errno. */
 	open(ctx: number): number;
-	/** Its file was released: forget everything of it. */
+	/** Its file was released: its context goes; its jobs are the device's to end (abortAll()). */
 	close(ctx: number): void;
-	/** A job; its completion is device.complete(). 0, or a negative errno (then none follows). */
+	/** A job; it ends with device.complete() or abort(). 0, or a negative errno (then neither follows). */
 	submit(job: NnJob): number;
 }
 
 export interface NnDeviceStats {
 	submitted: number;
 	completed: number;
-	/** Jobs forgotten because their file closed first. */
-	dropped: number;
+	/** Jobs ended before their end: their file closed, or the device went. */
+	aborted: number;
 	bytesRead: number;
 	bytesWritten: number;
-	/** Buffers given to WebNN as a view on guest memory, and gathered or scattered through a copy. */
+	/** Buffers given to WebNN as a view on guest memory (to read, or as a tensor read's destination), and gathered or scattered through a copy. */
 	views: number;
 	copies: number;
 	/** Segments of all buffers (one each when the guest's pages are adjacent). */
@@ -187,7 +201,7 @@ export class NnDevice {
 	/** Did the kernel ask (wasm_driver_nn_init)? False for a kernel without kwnn. */
 	probed = false;
 	end: NnEnd | undefined;
-	stats: NnDeviceStats = { submitted: 0, completed: 0, dropped: 0, bytesRead: 0, bytesWritten: 0, views: 0, copies: 0, segments: 0, submitMs: 0, flightMs: 0, reapMs: 0, copyMs: 0 };
+	stats: NnDeviceStats = { submitted: 0, completed: 0, aborted: 0, bytesRead: 0, bytesWritten: 0, views: 0, copies: 0, segments: 0, submitMs: 0, flightMs: 0, reapMs: 0, copyMs: 0 };
 	#attached = false;
 	/** Has WebNN's end said yet whether there is a device? Its first word is an event either way. */
 	#settled = false;
@@ -196,6 +210,8 @@ export class NnDevice {
 	#events = 0;
 	#jobs = new Map<string, NnJob>();
 	#done: Done[] = [];
+	/** Where buffers of several segments are gathered: one, grown as needed, since WebNN copies at its calls. */
+	#gather: Uint8Array | undefined;
 	#memory: () => WebAssembly.Memory;
 	#raise: () => void;
 
@@ -235,7 +251,7 @@ export class NnDevice {
 		this.#text = why;
 		this.#attached = false;
 		this.#settled = true;
-		for (const j of [...this.#jobs.values()]) this.complete(j, -ENODEV);
+		for (const j of [...this.#jobs.values()]) this.abort(j, -ENODEV);
 		if (!change) return;
 		this.#events |= NN_EV_CHANGE;
 		this.#raise();
@@ -246,9 +262,10 @@ export class NnDevice {
 	}
 
 	/**
-	 * A READ buffer's bytes: a view on guest memory when it is one segment
-	 * (valid until the caller yields), else a copy. undefined once the job
-	 * is no longer alive.
+	 * A READ buffer's bytes: a view on guest memory when it is one segment,
+	 * else gathered. Valid until the caller yields or asks for another
+	 * buffer: what it is passed to must copy it at once, as WebNN does.
+	 * undefined once the job is no longer alive.
 	 */
 	bytes(job: NnJob, index: number): Uint8Array | undefined {
 		const b = job.bufs[index];
@@ -262,7 +279,10 @@ export class NnDevice {
 		}
 		this.stats.copies++;
 		const t0 = performance.now();
-		const out = new Uint8Array(b.size);
+		if (!this.#gather || this.#gather.length < b.size) this.#gather = new Uint8Array(b.size);
+		const out = this.#gather.subarray(0, b.size);
+		// (a large one is not kept for the small ones after it)
+		if (this.#gather.length > SPARE_MAX_BYTES) this.#gather = undefined;
 		let n = 0;
 		for (const [addr, len] of b.segs) {
 			const take = Math.min(len, b.size - n);
@@ -272,6 +292,28 @@ export class NnDevice {
 		}
 		this.stats.copyMs += performance.now() - t0;
 		return out;
+	}
+
+	/**
+	 * A WRITE buffer of one segment, as the destination of a tensor read: the
+	 * view on guest memory, with the job marked as written to until settled()
+	 * is called for it, once. undefined for a buffer of several segments (the
+	 * caller reads into memory of its own and calls fill()), or of another
+	 * size than `size`.
+	 */
+	direct(job: NnJob, index: number, size: number): Uint8Array | undefined {
+		const b = job.bufs[index];
+		if (!job.alive || !b || !(b.flags & NN_BUF_WRITE) || b.size !== size || b.segs.length !== 1) return undefined;
+		const [addr] = b.segs[0]!;
+		job.direct++;
+		this.stats.views++;
+		this.stats.bytesWritten += size;
+		return this.#u8().subarray(addr, addr + size);
+	}
+
+	/** A read into direct()'s view has ended (resolved or rejected): nothing of it is written any more. */
+	settled(job: NnJob): void {
+		if (--job.direct === 0 && job.aborted !== undefined) this.#end(job, job.aborted);
 	}
 
 	/** Fill a WRITE buffer from `data`; false when the job is gone or the sizes differ. */
@@ -296,18 +338,42 @@ export class NnDevice {
 	/**
 	 * WebNN's end: `job` finished with `status` (0, or a negative errno for
 	 * what no reply can say) and `reply` (UTF-8 JSON, which must fit: a
-	 * longer one is the caller's to shorten). Nothing happens for a job that
-	 * is no longer alive.
+	 * longer one is the caller's to shorten), with all of its reads settled.
+	 * Nothing happens for a job that is no longer alive.
 	 */
 	complete(job: NnJob, status: number, reply?: Uint8Array): void {
 		if (!job.alive) return;
-		job.alive = false;
-		this.#jobs.delete(`${job.ctx}:${job.id}`);
 		let replyLen = 0;
 		if (reply && reply.length <= job.replyMax) {
 			this.#u8().set(reply, job.replyAt);
 			replyLen = reply.length;
 		} else if (reply) status = status || -EPROTO;
+		this.#end(job, status, replyLen);
+	}
+
+	/**
+	 * End `job` before its end, with `status`: at once, or, while the browser
+	 * is still writing into its buffers, when that has settled. No more of
+	 * it runs (its messages check `alive`).
+	 */
+	abort(job: NnJob, status: number): void {
+		if (!job.alive) return;
+		job.alive = false;
+		this.stats.aborted++;
+		if (job.direct) job.aborted = status;
+		else this.#end(job, status);
+	}
+
+	/** abort() every job of a file. */
+	abortAll(ctx: number, status: number): void {
+		for (const j of [...this.#jobs.values()]) if (j.ctx === ctx) this.abort(j, status);
+	}
+
+	/** Hand `job` back to the kernel: from here on nothing of it is touched. */
+	#end(job: NnJob, status: number, replyLen = 0): void {
+		job.alive = false;
+		job.aborted = undefined;
+		if (!this.#jobs.delete(`${job.ctx}:${job.id}`)) return;
 		this.stats.completed++;
 		const now = performance.now();
 		this.stats.flightMs += now - job.at;
@@ -352,14 +418,8 @@ export class NnDevice {
 			},
 			wasm_driver_nn_close: (ctx: number): void => {
 				ctx >>>= 0;
-				// Forget its jobs first: nothing of them is written after this returns.
-				for (const [key, j] of this.#jobs) {
-					if (j.ctx !== ctx) continue;
-					j.alive = false;
-					this.#jobs.delete(key);
-					this.stats.dropped++;
-				}
-				this.#done = this.#done.filter((d) => d.ctx !== ctx);
+				// Its jobs end now, or as soon as the browser has stopped writing their buffers; the kernel reaps them all the same.
+				this.abortAll(ctx, -ECANCELED);
 				this.end?.close(ctx);
 			},
 			wasm_driver_nn_submit: (ptr: number | bigint): number => {
@@ -399,7 +459,7 @@ export class NnDevice {
 				}
 				// A copy: TextDecoder may refuse a shared memory's view, and the kernel reuses the bytes.
 				const cmd = textDecoder.decode(mem.slice(cmdAt, cmdAt + cmdLen));
-				const job: NnJob = { ctx, id, cmd, bufs, replyAt, replyMax, alive: true, at: t0 };
+				const job: NnJob = { ctx, id, cmd, bufs, replyAt, replyMax, alive: true, direct: 0, aborted: undefined, at: t0 };
 				this.#jobs.set(key, job);
 				const r = this.end.submit(job);
 				if (r) {
@@ -408,10 +468,10 @@ export class NnDevice {
 					return r;
 				}
 				this.stats.submitted++;
-				// (a job that completed during the call counted its flight from t0: take the call's time off again)
+				// (a job that ended during the call counted its flight from t0: take the call's time off again)
 				const now = performance.now();
 				this.stats.submitMs += now - t0;
-				if (job.alive) job.at = now;
+				if (this.#jobs.has(key)) job.at = now;
 				else this.stats.flightMs -= now - t0;
 				return 0;
 			},
@@ -704,6 +764,8 @@ export class NnHost implements Nn, NnEnd {
 	};
 	/** Data type sizes in bits by the JSON of the context options that gave them (measured once each). */
 	#types = new Map<string, Record<string, number>>();
+	/** Buffers of finished tensor reads, kept for the next ones. */
+	#spares: Uint8Array[] = [];
 	#down = false;
 	#probing = false;
 	#readyResolve!: (s: string) => void;
@@ -797,10 +859,11 @@ export class NnHost implements Nn, NnEnd {
 	close(ctx: number): void {
 		const c = this.#ctxs.get(ctx);
 		if (!c) return;
+		// (the device has aborted its jobs: none of them runs on)
 		c.closed = true;
 		c.queue.length = 0;
 		this.#ctxs.delete(ctx);
-		// Everything made on it goes with the context.
+		// Everything made on it goes with the context; reads in flight reject, which settles them.
 		try {
 			c.ml?.destroy();
 		} catch (e) {
@@ -840,6 +903,11 @@ export class NnHost implements Nn, NnEnd {
 
 	#start(c: Ctx, job: NnJob): void {
 		let msgs: Message[];
+		if (!job.alive) {
+			// Aborted while it waited (the device went).
+			this.#next(c);
+			return;
+		}
 		try {
 			const parsed: unknown = JSON.parse(job.cmd);
 			if (!Array.isArray(parsed)) throw new StreamError("a job is a JSON array of messages");
@@ -862,6 +930,11 @@ export class NnHost implements Nn, NnEnd {
 	#run(c: Ctx, job: NnJob, msgs: Message[], i: number, results: unknown[], pending: Promise<void>[]): void {
 		for (; i < msgs.length; i++) {
 			if (c.closed) return;
+			if (!job.alive) {
+				// Aborted between two messages: the context's next job may still run (it fails by itself if the context is gone).
+				this.#next(c);
+				return;
+			}
 			const m = msgs[i]!;
 			let r: unknown;
 			try {
@@ -918,8 +991,8 @@ export class NnHost implements Nn, NnEnd {
 		this.#next(c);
 	}
 
-	#finish(c: Ctx, job: NnJob, reply: object | undefined): void {
-		if (c.closed || !this.device) return;
+	#finish(_c: Ctx, job: NnJob, reply: object | undefined): void {
+		if (!this.device || !job.alive) return;
 		if (!reply) {
 			this.device.complete(job, 0, REPLY_EMPTY);
 			return;
@@ -1021,13 +1094,20 @@ export class NnHost implements Nn, NnEnd {
 			const args = this.#decode(c, m.args ?? []);
 			if (!Array.isArray(args)) throw new StreamError("args is a list");
 			const r = (b.builder as unknown as Record<string, (...a: unknown[]) => unknown>)[name]!(...args);
-			if (Array.isArray(r)) {
+			const list = Array.isArray(r);
+			const operands = (list ? r : [r]) as MlOperandLike[];
+			for (const o of operands) if (!o || typeof o !== "object" || !("dataType" in o)) throw new StreamError(`${name} gave no operand`);
+			if ("base" in m) {
+				// For a caller that cannot know how many operands an operation gives: ids from `base` on, and what they are.
+				const base = m.base as number;
+				operands.forEach((operand, k) => this.#put(c, base + k, { kind: "operand", operand, builder: m.b as number }));
+				results.push({ list, operands: operands.map(descOf) });
+			} else if (list) {
 				const ids = m.ids;
-				if (!Array.isArray(ids) || ids.length !== r.length) throw new StreamError(`${name} gives ${r.length} operands: ids must name as many`);
-				r.forEach((operand, k) => this.#put(c, ids[k], { kind: "operand", operand: operand as MlOperandLike, builder: m.b as number }));
+				if (!Array.isArray(ids) || ids.length !== operands.length) throw new StreamError(`${name} gives ${operands.length} operands: ids must name as many`);
+				operands.forEach((operand, k) => this.#put(c, ids[k], { kind: "operand", operand, builder: m.b as number }));
 			} else {
-				if (!r || typeof r !== "object" || !("dataType" in r)) throw new StreamError(`${name} gave no operand`);
-				this.#put(c, m.id, { kind: "operand", operand: r as MlOperandLike, builder: m.b as number });
+				this.#put(c, m.id, { kind: "operand", operand: operands[0]!, builder: m.b as number });
 			}
 			return;
 		}
@@ -1098,9 +1178,7 @@ export class NnHost implements Nn, NnEnd {
 		}
 		case "read": {
 			const t = this.#obj(c, m.tensor, "tensor");
-			const index = m.buf as number;
-			this.#writable(job, index, t.bytes);
-			pending.push(this.#mlOf(c).readTensor(t.tensor).then((buf) => this.#fill(c, job, index, buf)));
+			this.#read(c, job, m.buf, t.tensor, t.bytes, pending);
 			return;
 		}
 		case "compute":
@@ -1143,10 +1221,48 @@ export class NnHost implements Nn, NnEnd {
 		if (b.size !== bytes) throw new StreamError(`buffer ${String(index)} holds ${b.size} bytes, the tensor ${bytes}`);
 	}
 
-	#fill(c: Ctx, job: NnJob, index: number, buf: ArrayBuffer): void {
-		if (c.closed) return;
-		this.#stats.tensorBytesOut += buf.byteLength;
-		this.device?.fill(job, index, new Uint8Array(buf));
+	/**
+	 * Read `tensor` (of `bytes` bytes) into the job's WRITE buffer `index`:
+	 * the browser writes the guest's memory itself where the buffer is one
+	 * segment, else a spare buffer, which is then scattered.
+	 */
+	#read(c: Ctx, job: NnJob, index: unknown, tensor: MlTensorLike, bytes: number, pending: Promise<void>[]): void {
+		this.#writable(job, index, bytes);
+		const ml = this.#mlOf(c), dev = this.device!;
+		this.#stats.tensorBytesOut += bytes;
+		const view = dev.direct(job, index as number, bytes);
+		if (view) {
+			// The job is held until this has ended, however it ends.
+			let p: Promise<unknown>;
+			try {
+				p = ml.readTensor(tensor, view);
+			} catch (e) {
+				dev.settled(job);
+				throw e;
+			}
+			pending.push(p.then(() => {}).finally(() => dev.settled(job)));
+			return;
+		}
+		const spare = this.#spare(bytes);
+		pending.push(ml.readTensor(tensor, spare).then(() => void dev.fill(job, index as number, spare)).finally(() => this.#unspare(spare)));
+	}
+
+	/** A buffer of `n` bytes for a tensor read, from the spare ones if one is large enough. */
+	#spare(n: number): Uint8Array {
+		let best = -1;
+		for (let i = 0; i < this.#spares.length; i++) {
+			const len = this.#spares[i]!.length;
+			if (len >= n && (best < 0 || len < this.#spares[best]!.length)) best = i;
+		}
+		const whole = best >= 0 ? this.#spares.splice(best, 1)[0]! : new Uint8Array(n);
+		return whole.length === n ? whole : whole.subarray(0, n);
+	}
+
+	#unspare(b: Uint8Array): void {
+		const whole = b.length === b.buffer.byteLength ? b : new Uint8Array(b.buffer);
+		let held = whole.length;
+		for (const x of this.#spares) held += x.length;
+		if (this.#spares.length < SPARE_MAX && held <= SPARE_MAX_BYTES) this.#spares.push(whole);
 	}
 
 	/** A "data" object's bytes, once: it is consumed. */
@@ -1224,9 +1340,7 @@ export class NnHost implements Nn, NnEnd {
 			for (const name of Object.keys(outs)) {
 				const t = io.outputs[name];
 				if (!t) throw new StreamError(`the graph has no output ${name}`);
-				const index = outs[name] as number;
-				this.#writable(job, index, io.sizes[`o:${name}`]!);
-				pending.push(ml.readTensor(t).then((buf) => this.#fill(c, job, index, buf)));
+				this.#read(c, job, outs[name], t, io.sizes[`o:${name}`]!, pending);
 			}
 		};
 		if (g.io) return go(g.io);
@@ -1259,8 +1373,8 @@ export class NnHost implements Nn, NnEnd {
 		c.lost = message;
 		this.#stats.losses++;
 		this.#log(`context ${c.id} was lost: ${message}`);
-		// What was in flight ends as lost; the file's later jobs are refused (-EIO) until it is closed.
-		c.queue.length = 0;
+		// What runs fails by itself (the context's promises reject); what waited ends here, and the file's later jobs are refused (-EIO) until it is closed.
+		for (const j of c.queue.splice(0)) this.device?.abort(j, -EIO);
 		this.onChange?.();
 		void this.probe();
 	}
@@ -1277,7 +1391,7 @@ async function measureTypes(ml: MlContextLike, limits: Record<string, unknown>):
 	await Promise.all([...names].map(async (dataType) => {
 		try {
 			const t = await ml.createTensor({ dataType, shape: [16], readable: true });
-			const n = (await ml.readTensor(t)).byteLength;
+			const n = ((await ml.readTensor(t)) as ArrayBuffer).byteLength;
 			t.destroy?.();
 			out[dataType] = (n * 8) / 16;
 		} catch {

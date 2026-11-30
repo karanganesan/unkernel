@@ -91,7 +91,7 @@ describe("kwnn", { skip: noDriver }, () => {
 				assert.equal(vm.nn!.status.state, "attached");
 				assert.ok(await until(() => vm.stats().nn!.jobs > 50 && vm.stats().nn!.contexts === 0, 5000), JSON.stringify(vm.stats().nn));
 				const s = vm.stats().nn!;
-				assert.ok(s.graphs >= 9 && s.device!.submitted === s.device!.completed + s.device!.dropped, JSON.stringify(s));
+				assert.ok(s.graphs >= 9 && s.device!.submitted === s.device!.completed, JSON.stringify(s));
 				const info = await vm.exec("kwbox", ["nn", "info"]);
 				assert.match(info.stdout, /^device +\/dev\/accel\/accel\d+ \(kwnn 1\.0\.0: WebNN accelerator of the JavaScript host\)$/m);
 				assert.match(info.stdout, /^host +FakeMl \(JavaScript, 44 operations\)$/m);

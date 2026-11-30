@@ -15,15 +15,27 @@ accelerator.
 As with a GPU, the kernel moves command streams and memory and knows
 nothing of what is in them. An open file is one context of the host's.
 A job (DRM_IOCTL_KWNN_SUBMIT) is a command stream, copied in, with
-buffers of the caller's memory and room for a reply. The buffers' pages
-are pinned and given to the host as segments of their addresses, so the
-host reads constants and tensor data out of them and writes results
-into them without a copy in the kernel. They stay pinned until the job
-has been waited for (DRM_IOCTL_KWNN_WAIT, or the submit itself with
-DRM_KWNN_SUBMIT_WAIT) or its file is closed. A job submitted with
-DRM_KWNN_SUBMIT_EVENT sends a DRM event when it is done, for programs
-that poll(). DRM_IOCTL_KWNN_DEV_QUERY answers the limits of a job and
-what the host says it is.
+buffers and room for a reply. A buffer is memory of the caller, whose
+pages are pinned for the job, or a range of a buffer object
+(DRM_IOCTL_KWNN_BO_CREATE, a GEM object mapped with mmap()): pages the
+driver allocated next to each other as far as the allocator had them
+so (a block of the order that holds them, or a row of the largest
+blocks, picked from a few more than needed). Either way the host gets
+the addresses as segments, runs of adjacent pages, reads constants and
+tensor data out of them and writes results into them, with no copy in
+the kernel; a buffer of one segment, as a buffer object's mostly is,
+needs none in the host either. DRM_IOCTL_KWNN_WAIT, or the submit
+itself with DRM_KWNN_SUBMIT_WAIT, waits for a job and takes its reply;
+a job submitted with DRM_KWNN_SUBMIT_EVENT sends a DRM event when it is
+done, for programs that poll(). DRM_IOCTL_KWNN_DEV_QUERY answers the
+limits of a job and what the host says it is.
+
+The host may write a job's buffers and reply until it has completed
+the job, and it completes every job it took, once, also after the
+job's file was closed (the browser may still be writing a tensor it
+was asked to read). So a job's pins and buffer objects are released
+only when the host is done with it: by the task that waits for it, or,
+for a job whose file was closed, by a work item after the reap.
 
 Seven imports, none of which suspends: wasm_driver_nn_init() (> 0: the
 host may have an accelerator; <= 0: none, and then nothing is
@@ -32,9 +44,7 @@ events the read clears: jobs done, attached or detached), _info() (the
 limits and the description, or why there is none, which is logged
 once), _open(ctx) and _close(ctx) (a file), _submit(job) (a struct
 kwnn_hjob, read during the call) and _reap(done, max) (finished jobs).
-The host raises WASM_IRQ_NN (15) when it sets an event. After the host
-has completed a job, and after _close() returned for a file, it writes
-nothing more for it.
+The host raises WASM_IRQ_NN (15) when it sets an event.
 
 A submit on the host's CPU reaps at once what the host finished during
 the call, and a task that waits first asks the host itself; otherwise
@@ -45,19 +55,20 @@ submit again.
 
 A restored snapshot runs on a new host, which has none of the
 contexts: the park restore notifier ends every job with -ENODEV and
-makes the device stale, and the work item unplugs it and registers a
-new one if the new host has an accelerator.
+makes the device stale (it takes no new file from then on), and the
+work item unplugs it and registers a new one if the new host has an
+accelerator.
 
 On SMP the host's imports answer on CPU 0 alone, and its interrupt
-arrives there. The work item runs on CPU 0, open and close go through
+arrives there. The work items run on CPU 0, open and close go through
 kw_host_call(), and a submit on another CPU queues the job and raises
 WASM_IRQ_NN on CPU 0, whose handler hands it to the host.
 ---
- drivers/accel/Kconfig         |  13 +
- drivers/accel/Makefile        |   1 +
- drivers/accel/kwnn.c          | 914 ++++++++++++++++++++++++++++++++++
- include/uapi/drm/kwnn_accel.h | 160 ++++++
- 4 files changed, 1088 insertions(+)
+ drivers/accel/Kconfig         |   13 +
+ drivers/accel/Makefile        |    1 +
+ drivers/accel/kwnn.c          | 1206 +++++++++++++++++++++++++++++++++
+ include/uapi/drm/kwnn_accel.h |  195 ++++++
+ 4 files changed, 1415 insertions(+)
  create mode 100644 drivers/accel/kwnn.c
  create mode 100644 include/uapi/drm/kwnn_accel.h
 
@@ -97,7 +108,7 @@ diff --git a/drivers/accel/kwnn.c b/drivers/accel/kwnn.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/accel/kwnn.c
-@@ -0,0 +1,914 @@
+@@ -0,0 +1,1206 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwnn: a compute accelerator on the JavaScript host's WebNN
@@ -114,15 +125,23 @@ new file mode 100644
 + * As with a GPU, the kernel moves command streams and memory and knows
 + * nothing of what is in them. An open file is one context of the host's. A
 + * job (DRM_IOCTL_KWNN_SUBMIT) is a command stream, copied in, with buffers
-+ * of the caller's memory and room for a reply. The buffers' pages are
-+ * pinned and their addresses given to the host as segments (the kernel runs
-+ * in the direct map: a page's address is its place in the host's view of
-+ * the memory), so the host reads constants and tensor data out of them and
-+ * writes results into them without a copy in the kernel. They stay pinned
-+ * until the job has been waited for (DRM_IOCTL_KWNN_WAIT, or the submit
-+ * itself with DRM_KWNN_SUBMIT_WAIT) or its file is closed. After the host
-+ * has completed a job, and after wasm_driver_nn_close() returned for a
-+ * file, the host writes nothing more for it.
++ * and room for a reply. A buffer is memory of the caller, whose pages are
++ * pinned for the job, or a range of a buffer object
++ * (DRM_IOCTL_KWNN_BO_CREATE, mapped with mmap()): pages the driver
++ * allocated next to each other as far as the allocator had them so. Either way the host gets the addresses as segments, runs
++ * of adjacent pages (the kernel runs in the direct map: a page's address
++ * is its place in the host's view of the memory), reads constants and
++ * tensor data out of them and writes results into them, with no copy in
++ * the kernel; a buffer of one segment, as a buffer object's mostly is,
++ * needs none in the host either.
++ *
++ * The host may write a job's buffers and reply until it has completed the
++ * job, and it completes every job it took, once, also after the job's file
++ * was closed (the browser may still be writing a tensor it was asked to
++ * read). So a job's pins and buffer objects are released only when the
++ * host is done with it: by the task that waits for it
++ * (DRM_IOCTL_KWNN_WAIT, or the submit itself with DRM_KWNN_SUBMIT_WAIT), or,
++ * for a job whose file was closed, by a work item after the reap.
 + *
 + * Seven imports (js/core/nn.ts), none of which suspends:
 + * wasm_driver_nn_init() (> 0: the host may have an accelerator; <= 0: none,
@@ -163,6 +182,7 @@ new file mode 100644
 +#include <linux/platform_device.h>
 +#include <linux/sched/signal.h>
 +#include <linux/slab.h>
++#include <linux/sort.h>
 +#include <linux/spinlock.h>
 +#include <linux/string.h>
 +#include <linux/uaccess.h>
@@ -171,6 +191,7 @@ new file mode 100644
 +#include <drm/drm_accel.h>
 +#include <drm/drm_drv.h>
 +#include <drm/drm_file.h>
++#include <drm/drm_gem.h>
 +#include <drm/drm_ioctl.h>
 +#include <drm/drm_utils.h>
 +#include <drm/kwnn_accel.h>
@@ -268,20 +289,32 @@ new file mode 100644
 +struct kwnn_event {
 +	struct drm_pending_event base;
 +	struct drm_kwnn_event_done event;
++	struct kwnn_event *next;	/* kwnn_postclose()'s list */
 +};
 +
-+/* The pages of one buffer in kwnn_job.pages. */
++/* A buffer object: pages of their own (split_page()), sorted by address. */
++struct kwnn_bo {
++	struct drm_gem_object base;
++	struct page **pages;
++	unsigned long npages;
++};
++
++#define to_kwnn_bo(obj) container_of(obj, struct kwnn_bo, base)
++
++/* The pages of one buffer of a job: pinned ones of the caller, or a buffer object's. */
 +struct kwnn_span {
-+	unsigned long first;
++	struct page **pages;
 +	unsigned long n;
++	struct kwnn_bo *bo;	/* holds a reference, or NULL */
++	bool pinned;
 +	bool write;
 +};
 +
 +struct kwnn_job {
-+	struct list_head node;		/* kwnn_file.jobs */
++	struct list_head node;		/* kwnn_file.jobs; kwnn_dead for a done job without a file */
 +	struct list_head pnode;		/* kwnn_pending, or empty */
 +	struct hlist_node hnode;	/* kwnn_hash while the host may still have it */
-+	struct kwnn_file *kf;
++	struct kwnn_file *kf;		/* NULL once its file was closed */
 +	struct kwnn_event *event;	/* to send when done, or NULL */
 +	bool done;			/* the host has nothing of it any more */
 +	bool waiting;			/* a task waits for it and will take it */
@@ -309,6 +342,8 @@ new file mode 100644
 +static bool kwnn_host_attached;		/* as last read */
 +static struct drm_device *kwnn_live;	/* the registered device while it is this host's: files open on no other */
 +static bool kwnn_stale;			/* a restored snapshot: the registered device is the old host's */
++static LIST_HEAD(kwnn_dead);		/* done, their files closed: for kwnn_free_work */
++static struct work_struct kwnn_free_work;
 +
 +/* Registers and unregisters (may sleep), on CPU 0. */
 +static DEFINE_MUTEX(kwnn_mutex);
@@ -359,6 +394,12 @@ new file mode 100644
 +	job->status = status;
 +	job->reply_len = status ? 0 : min(reply_len, job->h.reply_max);
 +	job->done = true;
++	if (!job->kf) {
++		/* Nobody waits for it: what it holds goes in process context. */
++		list_add_tail(&job->node, &kwnn_dead);
++		queue_work(system_percpu_wq, &kwnn_free_work);
++		return;
++	}
 +	if (job->event) {
 +		job->event->event.status = status;
 +		drm_send_event(job->kf->file->minor->dev, &job->event->base);
@@ -460,7 +501,7 @@ new file mode 100644
 +#endif
 +}
 +
-+/* Not on a list any more, and nothing of the host's: let go of what @job holds. */
++/* Not on a list any more, and nothing of the host's: let go of what @job holds. May sleep. */
 +static void kwnn_job_free(struct kwnn_job *job)
 +{
 +	u32 i;
@@ -468,15 +509,31 @@ new file mode 100644
 +	for (i = 0; i < job->nspans; i++) {
 +		const struct kwnn_span *s = &job->spans[i];
 +
-+		if (s->write)
-+			unpin_user_pages_dirty_lock(job->pages + s->first, s->n, true);
-+		else
-+			unpin_user_pages(job->pages + s->first, s->n);
++		if (s->bo)
++			drm_gem_object_put(&s->bo->base);
++		else if (s->pinned && s->write)
++			unpin_user_pages_dirty_lock(s->pages, s->n, true);
++		else if (s->pinned)
++			unpin_user_pages(s->pages, s->n);
 +	}
 +	kvfree(job->pages);
 +	kvfree(job->tail);
 +	kvfree(job->reply);
 +	kfree(job);
++}
++
++/* The jobs that were done after their files had been closed. */
++static void kwnn_free_work_fn(struct work_struct *work)
++{
++	struct kwnn_job *job, *t;
++	unsigned long flags;
++	LIST_HEAD(dead);
++
++	spin_lock_irqsave(&kwnn_lock, flags);
++	list_splice_init(&kwnn_dead, &dead);
++	spin_unlock_irqrestore(&kwnn_lock, flags);
++	list_for_each_entry_safe(job, t, &dead, node)
++		kwnn_job_free(job);
 +}
 +
 +static int kwnn_open(struct drm_device *ddev, struct drm_file *file)
@@ -508,27 +565,41 @@ new file mode 100644
 +{
 +	struct kwnn_file *kf = file->driver_priv;
 +	struct kwnn_call c = { .ctx = kf->ctx };
++	struct kwnn_event *events = NULL, *ev;
 +	struct kwnn_job *job, *t;
 +	unsigned long flags;
 +	LIST_HEAD(gone);
 +
-+	/* What CPU 0 has not handed over yet never goes. */
 +	spin_lock_irqsave(&kwnn_lock, flags);
-+	list_for_each_entry(job, &kf->jobs, node)
++	list_for_each_entry_safe(job, t, &kf->jobs, node) {
++		/* What CPU 0 has not handed over yet never goes. */
 +		if (!list_empty(&job->pnode))
 +			kwnn_finish(job, -ENODEV, 0);
-+	spin_unlock_irqrestore(&kwnn_lock, flags);
-+	/* After this the host writes nothing of the file's jobs, and reaps none. */
-+	kwnn_call(&c);
-+	spin_lock_irqsave(&kwnn_lock, flags);
-+	list_for_each_entry(job, &kf->jobs, node) {
-+		hash_del(&job->hnode);
-+		job->done = true;
++		if (job->done) {
++			list_move_tail(&job->node, &gone);
++			continue;
++		}
++		/*
++		 * The host has it, and may be writing its buffers: it stays
++		 * as it is, without a file, until the host has completed it.
++		 */
++		list_del_init(&job->node);
++		job->kf = NULL;
++		if (job->event) {
++			job->event->next = events;
++			events = job->event;
++			job->event = NULL;
++		}
 +	}
-+	list_splice_init(&kf->jobs, &gone);
 +	spin_unlock_irqrestore(&kwnn_lock, flags);
++	/* The host ends the file's context, and its jobs as soon as nothing writes for them. */
++	kwnn_call(&c);
++	/* (the DRM core has unlinked the file's pending events) */
++	while ((ev = events)) {
++		events = ev->next;
++		drm_event_cancel_free(ddev, &ev->base);
++	}
 +	list_for_each_entry_safe(job, t, &gone, node) {
-+		/* (the DRM core has unlinked the file's pending events) */
 +		if (job->event)
 +			drm_event_cancel_free(ddev, &job->event->base);
 +		kwnn_job_free(job);
@@ -573,8 +644,19 @@ new file mode 100644
 +	return ret;
 +}
 +
-+/* Pin the buffers' pages and build the host's view of them in a new job. */
-+static struct kwnn_job *kwnn_job_create(struct kwnn_file *kf, const struct drm_kwnn_submit *args,
++/* Runs of adjacent pages among @n pages. */
++static unsigned long kwnn_runs(struct page **pages, unsigned long n)
++{
++	unsigned long p, runs = 1;
++
++	for (p = 1; p < n; p++)
++		if (page_to_pfn(pages[p]) != page_to_pfn(pages[p - 1]) + 1)
++			runs++;
++	return runs;
++}
++
++/* Take the buffers' pages and build the host's view of them in a new job. */
++static struct kwnn_job *kwnn_job_create(struct drm_file *file, const struct drm_kwnn_submit *args,
 +					const struct drm_kwnn_buf *bufs)
 +{
 +	unsigned long npages = 0, nsegs = 0, p;
@@ -589,26 +671,42 @@ new file mode 100644
 +		return ERR_PTR(-ENOMEM);
 +	INIT_LIST_HEAD(&job->pnode);
 +	INIT_HLIST_NODE(&job->hnode);
-+	job->kf = kf;
++	job->kf = file->driver_priv;
 +	job->waiting = args->flags & DRM_KWNN_SUBMIT_WAIT;
 +
++	/* The buffer objects' ranges, and how many pages of the caller's memory to pin. */
 +	for (i = 0; i < args->nbufs; i++) {
 +		const struct drm_kwnn_buf *b = &bufs[i];
-+		unsigned long n;
++		struct kwnn_span *s = &job->spans[i];
++		struct drm_gem_object *obj;
 +
 +		err = -EINVAL;
-+		if (!b->size || b->handle || !(b->flags & (DRM_KWNN_BUF_READ | DRM_KWNN_BUF_WRITE)) ||
-+		    (b->flags & ~(DRM_KWNN_BUF_READ | DRM_KWNN_BUF_WRITE)))
++		if (!b->size || !(b->flags & (DRM_KWNN_BUF_READ | DRM_KWNN_BUF_WRITE)) ||
++		    (b->flags & ~(DRM_KWNN_BUF_READ | DRM_KWNN_BUF_WRITE)) || b->ptr + b->size < b->ptr)
 +			goto err;
-+		if (b->ptr + b->size < b->ptr || !access_ok(u64_to_user_ptr(b->ptr), b->size))
++		s->n = ((b->ptr + b->size - 1) >> PAGE_SHIFT) - (b->ptr >> PAGE_SHIFT) + 1;
++		s->write = b->flags & DRM_KWNN_BUF_WRITE;
++		job->nspans = i + 1;
++		if (b->handle) {
++			obj = drm_gem_object_lookup(file, b->handle);
++			err = -ENOENT;
++			if (!obj)
++				goto err;
++			s->bo = to_kwnn_bo(obj);
++			err = -EINVAL;
++			if (b->ptr + b->size > obj->size)
++				goto err;
++			s->pages = s->bo->pages + (b->ptr >> PAGE_SHIFT);
++			nsegs += kwnn_runs(s->pages, s->n);
++			continue;
++		}
++		err = -EFAULT;
++		if (!access_ok(u64_to_user_ptr(b->ptr), b->size))
 +			goto err;
-+		n = ((b->ptr + b->size - 1) >> PAGE_SHIFT) - (b->ptr >> PAGE_SHIFT) + 1;
-+		if (n > KWNN_MAX_PAGES - npages)
++		err = -EINVAL;
++		if (s->n > KWNN_MAX_PAGES - npages)
 +			goto err;
-+		job->spans[i].first = npages;
-+		job->spans[i].n = n;
-+		job->spans[i].write = b->flags & DRM_KWNN_BUF_WRITE;
-+		npages += n;
++		npages += s->n;
 +	}
 +	err = -ENOMEM;
 +	if (npages) {
@@ -616,24 +714,23 @@ new file mode 100644
 +		if (!job->pages)
 +			goto err;
 +	}
-+	for (i = 0; i < args->nbufs; i++) {
++	for (i = 0, p = 0; i < args->nbufs; i++) {
 +		struct kwnn_span *s = &job->spans[i];
 +		long got;
 +
-+		got = pin_user_pages_fast(bufs[i].ptr & PAGE_MASK, s->n, s->write ? FOLL_WRITE : 0,
-+					  job->pages + s->first);
++		if (s->bo)
++			continue;
++		s->pages = job->pages + p;
++		p += s->n;
++		got = pin_user_pages_fast(bufs[i].ptr & PAGE_MASK, s->n, s->write ? FOLL_WRITE : 0, s->pages);
 +		if (got != s->n) {
 +			if (got > 0)
-+				unpin_user_pages(job->pages + s->first, got);
++				unpin_user_pages(s->pages, got);
 +			err = got < 0 ? got : -EFAULT;
 +			goto err;
 +		}
-+		job->nspans = i + 1;
-+		/* The buffer's runs of adjacent pages. */
-+		nsegs++;
-+		for (p = 1; p < s->n; p++)
-+			if (page_to_pfn(job->pages[s->first + p]) != page_to_pfn(job->pages[s->first + p - 1]) + 1)
-+				nsegs++;
++		s->pinned = true;
++		nsegs += kwnn_runs(s->pages, s->n);
 +	}
 +
 +	err = -ENOMEM;
@@ -653,7 +750,7 @@ new file mode 100644
 +		hbufs[i].flags = bufs[i].flags;
 +		hbufs[i].size = bufs[i].size;
 +		for (p = 0; p < s->n; p++) {
-+			u64 addr = (uintptr_t)page_address(job->pages[s->first + p]) + off;
++			u64 addr = (uintptr_t)page_address(s->pages[p]) + off;
 +			u64 len = min_t(u64, PAGE_SIZE - off, left);
 +
 +			if (hbufs[i].nsegs && seg[-1].addr + seg[-1].len == addr) {
@@ -671,7 +768,7 @@ new file mode 100644
 +	err = -EFAULT;
 +	if (copy_from_user(seg, u64_to_user_ptr(args->cmd), args->cmd_size))
 +		goto err;
-+	job->h.ctx = kf->ctx;
++	job->h.ctx = job->kf->ctx;
 +	job->h.cmd = (uintptr_t)seg;
 +	job->h.cmd_len = args->cmd_size;
 +	job->h.nbufs = args->nbufs;
@@ -743,7 +840,7 @@ new file mode 100644
 +		if (IS_ERR(bufs))
 +			return PTR_ERR(bufs);
 +	}
-+	job = kwnn_job_create(kf, args, bufs);
++	job = kwnn_job_create(file, args, bufs);
 +	kvfree(bufs);
 +	if (IS_ERR(job))
 +		return PTR_ERR(job);
@@ -828,27 +925,232 @@ new file mode 100644
 +	return kwnn_take(job, args->reply, args->reply_size, &args->reply_len, &args->status);
 +}
 +
++static void kwnn_bo_free(struct drm_gem_object *obj)
++{
++	struct kwnn_bo *bo = to_kwnn_bo(obj);
++	unsigned long i;
++
++	drm_gem_object_release(obj);
++	for (i = 0; i < bo->npages; i++)
++		__free_page(bo->pages[i]);
++	kvfree(bo->pages);
++	kfree(bo);
++}
++
++static int kwnn_bo_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
++{
++	struct kwnn_bo *bo = to_kwnn_bo(obj);
++
++	/* The pages are the object's for every mapping: no private copies of them. */
++	if (vma_is_cow_mapping(vma))
++		return -EINVAL;
++	/* (drm_gem_mmap() left the fake offset) */
++	vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
++	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
++	return vm_map_pages(vma, bo->pages, bo->npages);
++}
++
++static const struct vm_operations_struct kwnn_bo_vm_ops = {
++	.open = drm_gem_vm_open,
++	.close = drm_gem_vm_close,
++};
++
++static const struct drm_gem_object_funcs kwnn_bo_funcs = {
++	.free = kwnn_bo_free,
++	.mmap = kwnn_bo_mmap,
++	.vm_ops = &kwnn_bo_vm_ops,
++};
++
++static int kwnn_cmp_pages(const void *a, const void *b)
++{
++	unsigned long x = page_to_pfn(*(struct page *const *)a), y = page_to_pfn(*(struct page *const *)b);
++
++	return x < y ? -1 : x > y;
++}
++
++#define KWNN_BLOCK_ORDER	MAX_PAGE_ORDER
++#define KWNN_BLOCK_PAGES	(1UL << KWNN_BLOCK_ORDER)
++/* Blocks taken beyond the ones wanted, to find a row of adjacent ones. */
++#define KWNN_BLOCKS_SPARE	32U
++
++/* Breaks in the row of the @want blocks from @blk on (sorted by address). */
++static unsigned int kwnn_breaks(struct page **blk, unsigned int want)
++{
++	unsigned int i, breaks = 0;
++
++	for (i = 1; i < want; i++)
++		if (page_to_pfn(blk[i]) != page_to_pfn(blk[i - 1]) + KWNN_BLOCK_PAGES)
++			breaks++;
++	return breaks;
++}
++
++/*
++ * @want blocks of the largest order into @blk (room for KWNN_BLOCKS_SPARE
++ * more), sorted by address, in a row if the allocator has such: it is
++ * asked for a few more than wanted, the best row is kept and the rest
++ * given back. Returns how many it got.
++ */
++static unsigned int kwnn_blocks(struct page **blk, unsigned int want)
++{
++	unsigned int n = 0, i, at = 0, best = UINT_MAX;
++
++	while (n < want + KWNN_BLOCKS_SPARE) {
++		struct page *page = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | __GFP_NORETRY, KWNN_BLOCK_ORDER);
++
++		if (!page)
++			break;
++		for (i = n++; i && page_to_pfn(blk[i - 1]) > page_to_pfn(page); i--)
++			blk[i] = blk[i - 1];
++		blk[i] = page;
++		if (n < want)
++			continue;
++		best = UINT_MAX;
++		for (i = 0; i + want <= n && best; i++) {
++			unsigned int breaks = kwnn_breaks(blk + i, want);
++
++			if (breaks < best) {
++				best = breaks;
++				at = i;
++			}
++		}
++		if (!best)
++			break;
++	}
++	if (n <= want)
++		return n;
++	for (i = 0; i < n; i++)
++		if (i < at || i >= at + want)
++			__free_pages(blk[i], KWNN_BLOCK_ORDER);
++	memmove(blk, blk + at, want * sizeof(*blk));
++	return want;
++}
++
++/*
++ * A buffer object's pages: zeroed, each a page of its own, as few runs as
++ * the allocator has. Up to one block of the largest order: a block of the
++ * order that holds them, its rest given back. More: a row of the largest
++ * blocks. Whatever is missing then comes in smaller pieces.
++ */
++static int kwnn_bo_pages(struct kwnn_bo *bo, unsigned long npages)
++{
++	unsigned long got = 0, i;
++	struct page *page;
++
++	if (npages <= KWNN_BLOCK_PAGES) {
++		unsigned int order = get_order(npages << PAGE_SHIFT);
++
++		page = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | (order ? __GFP_NORETRY : 0), order);
++		if (page) {
++			if (order)
++				split_page(page, order);
++			for (i = 0; i < 1UL << order; i++) {
++				if (i < npages)
++					bo->pages[got++] = page + i;
++				else
++					__free_page(page + i);
++			}
++		}
++	} else {
++		unsigned int want = DIV_ROUND_UP(npages, KWNN_BLOCK_PAGES), n, b;
++		struct page **blk = kvmalloc_objs(*blk, want + KWNN_BLOCKS_SPARE);
++
++		if (!blk)
++			return -ENOMEM;
++		n = kwnn_blocks(blk, want);
++		for (b = 0; b < n; b++) {
++			split_page(blk[b], KWNN_BLOCK_ORDER);
++			for (i = 0; i < KWNN_BLOCK_PAGES; i++) {
++				if (got < npages)
++					bo->pages[got++] = blk[b] + i;
++				else
++					__free_page(blk[b] + i);
++			}
++		}
++		kvfree(blk);
++	}
++	while (got < npages) {
++		unsigned int order = min_t(unsigned int, KWNN_BLOCK_ORDER, ilog2(npages - got));
++
++		for (;; order--) {
++			page = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN | (order ? __GFP_NORETRY : 0), order);
++			if (page || !order)
++				break;
++		}
++		if (!page) {
++			while (got)
++				__free_page(bo->pages[--got]);
++			return -ENOMEM;
++		}
++		if (order)
++			split_page(page, order);
++		for (i = 0; i < 1UL << order; i++)
++			bo->pages[got++] = page + i;
++	}
++	/* By address, so that pieces that lie next to each other are one run too. */
++	sort(bo->pages, npages, sizeof(*bo->pages), kwnn_cmp_pages, NULL);
++	bo->npages = npages;
++	return 0;
++}
++
++static int kwnn_ioctl_bo_create(struct drm_device *ddev, void *data, struct drm_file *file)
++{
++	struct drm_kwnn_bo_create *args = data;
++	unsigned long npages;
++	struct kwnn_bo *bo;
++	int err;
++
++	if (args->flags || !args->size || args->size > (u64)KWNN_MAX_PAGES << PAGE_SHIFT)
++		return -EINVAL;
++	npages = PAGE_ALIGN(args->size) >> PAGE_SHIFT;
++	bo = kzalloc_obj(*bo);
++	if (!bo)
++		return -ENOMEM;
++	bo->pages = kvmalloc_objs(*bo->pages, npages);
++	err = bo->pages ? kwnn_bo_pages(bo, npages) : -ENOMEM;
++	if (err) {
++		kvfree(bo->pages);
++		kfree(bo);
++		return err;
++	}
++	bo->base.funcs = &kwnn_bo_funcs;
++	drm_gem_private_object_init(ddev, &bo->base, (size_t)npages << PAGE_SHIFT);
++	err = drm_gem_handle_create(file, &bo->base, &args->handle);
++	args->size = bo->base.size;
++	/* The handle holds it now, or nothing does. */
++	drm_gem_object_put(&bo->base);
++	return err;
++}
++
++static int kwnn_ioctl_bo_mmap_offset(struct drm_device *ddev, void *data, struct drm_file *file)
++{
++	struct drm_kwnn_bo_mmap_offset *args = data;
++	struct drm_gem_object *obj;
++	int err;
++
++	if (args->pad)
++		return -EINVAL;
++	obj = drm_gem_object_lookup(file, args->handle);
++	if (!obj)
++		return -ENOENT;
++	err = drm_gem_create_mmap_offset(obj);
++	if (!err)
++		args->offset = drm_vma_node_offset_addr(&obj->vma_node);
++	drm_gem_object_put(obj);
++	return err;
++}
++
 +static const struct drm_ioctl_desc kwnn_ioctls[] = {
 +	DRM_IOCTL_DEF_DRV(KWNN_DEV_QUERY, kwnn_ioctl_dev_query, 0),
 +	DRM_IOCTL_DEF_DRV(KWNN_SUBMIT, kwnn_ioctl_submit, 0),
 +	DRM_IOCTL_DEF_DRV(KWNN_WAIT, kwnn_ioctl_wait, 0),
++	DRM_IOCTL_DEF_DRV(KWNN_BO_CREATE, kwnn_ioctl_bo_create, 0),
++	DRM_IOCTL_DEF_DRV(KWNN_BO_MMAP_OFFSET, kwnn_ioctl_bo_mmap_offset, 0),
 +};
 +
-+/* DRM_ACCEL_FOPS without mmap: there are no buffer objects. */
-+static const struct file_operations kwnn_fops = {
-+	.owner		= THIS_MODULE,
-+	.open		= accel_open,
-+	.release	= drm_release,
-+	.unlocked_ioctl	= drm_ioctl,
-+	.compat_ioctl	= drm_compat_ioctl,
-+	.poll		= drm_poll,
-+	.read		= drm_read,
-+	.llseek		= noop_llseek,
-+	.fop_flags	= FOP_UNSIGNED_OFFSET,
-+};
++DEFINE_DRM_ACCEL_FOPS(kwnn_fops);
 +
 +static const struct drm_driver kwnn_driver = {
-+	.driver_features = DRIVER_COMPUTE_ACCEL,
++	.driver_features = DRIVER_COMPUTE_ACCEL | DRIVER_GEM,
 +	.open = kwnn_open,
 +	.postclose = kwnn_postclose,
 +	.ioctls = kwnn_ioctls,
@@ -993,6 +1295,7 @@ new file mode 100644
 +		return 0;
 +
 +	INIT_WORK(&kwnn_attach_work, kwnn_attach_work_fn);
++	INIT_WORK(&kwnn_free_work, kwnn_free_work_fn);
 +	kwnn_pdev = platform_device_register_simple("kwnn", -1, NULL, 0);
 +	if (IS_ERR(kwnn_pdev)) {
 +		err = PTR_ERR(kwnn_pdev);
@@ -1016,7 +1319,7 @@ diff --git a/include/uapi/drm/kwnn_accel.h b/include/uapi/drm/kwnn_accel.h
 new file mode 100644
 --- /dev/null
 +++ b/include/uapi/drm/kwnn_accel.h
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,195 @@
 +/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 +/*
 + * kwnn: the neural network accelerator of a unkernel instance, on the
@@ -1028,11 +1331,13 @@ new file mode 100644
 + * is there only while the host can make a WebNN context. Each open file
 + * is one context of the host's. Work is submitted as jobs: a command
 + * stream, opaque to the kernel (the host's messages, which the user-space
-+ * library writes: nn/PROTOCOL.md in unkernel), with buffers of the
-+ * caller's memory that the host reads (constants, tensor data in) or
-+ * fills (tensor data out), and room for a reply. The kernel holds the
-+ * buffers' pages from the submit until the job has been waited for, or
-+ * its file is closed.
++ * library writes: nn/PROTOCOL.md in unkernel), with buffers that the host
++ * reads (constants, tensor data in) or fills (tensor data out), and room
++ * for a reply. A buffer is any memory of the caller, or a range of a
++ * buffer object: memory the device allocates and the caller maps, in
++ * adjacent pages wherever it can be, which is what the host moves fastest.
++ * A buffer must stay as it is until its job is done; the host may write
++ * one it fills until then, also when the job's file has been closed.
 + */
 +#ifndef _UAPI_KWNN_ACCEL_H
 +#define _UAPI_KWNN_ACCEL_H
@@ -1054,6 +1359,10 @@ new file mode 100644
 +	DRM_KWNN_SUBMIT,
 +	/* Wait for a job and take its reply. */
 +	DRM_KWNN_WAIT,
++	/* Create a buffer object. */
++	DRM_KWNN_BO_CREATE,
++	/* The offset to mmap() a buffer object at. */
++	DRM_KWNN_BO_MMAP_OFFSET,
 +};
 +
 +/* What DRM_IOCTL_KWNN_DEV_QUERY answers. */
@@ -1092,13 +1401,16 @@ new file mode 100644
 +/* The host fills the buffer (a tensor read back). */
 +#define DRM_KWNN_BUF_WRITE	(1 << 1)
 +
-+/* A buffer of a job: memory of the caller, named in the commands by its index. */
++/*
++ * A buffer of a job, named in the commands by its index: size bytes at
++ * ptr in the caller's memory (handle 0), or at the offset ptr of the
++ * buffer object handle.
++ */
 +struct drm_kwnn_buf {
 +	__u64 ptr;
 +	__u64 size;
 +	/* DRM_KWNN_BUF_* */
 +	__u32 flags;
-+	/* Must be 0. */
 +	__u32 handle;
 +};
 +
@@ -1156,6 +1468,28 @@ new file mode 100644
 +	__s32 status;
 +};
 +
++/*
++ * A buffer object of size bytes (rounded up to pages, at most 1 GiB),
++ * zeroed. DRM_IOCTL_KWNN_BO_MMAP_OFFSET gives the offset to mmap() the
++ * device's file at (MAP_SHARED); DRM_IOCTL_GEM_CLOSE drops the handle. The
++ * memory lives while a handle, a mapping or a job has it.
++ */
++struct drm_kwnn_bo_create {
++	/* In; out: the size it has. */
++	__u64 size;
++	/* Must be 0. */
++	__u32 flags;
++	/* Out. */
++	__u32 handle;
++};
++
++struct drm_kwnn_bo_mmap_offset {
++	__u32 handle;
++	__u32 pad;
++	/* Out. */
++	__u64 offset;
++};
++
 +/* A job submitted with DRM_KWNN_SUBMIT_EVENT is done: wait for it to take its reply. */
 +#define DRM_KWNN_EVENT_DONE	0x80000000
 +
@@ -1171,6 +1505,10 @@ new file mode 100644
 +	DRM_IOWR(DRM_COMMAND_BASE + DRM_KWNN_SUBMIT, struct drm_kwnn_submit)
 +#define DRM_IOCTL_KWNN_WAIT \
 +	DRM_IOWR(DRM_COMMAND_BASE + DRM_KWNN_WAIT, struct drm_kwnn_wait)
++#define DRM_IOCTL_KWNN_BO_CREATE \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_KWNN_BO_CREATE, struct drm_kwnn_bo_create)
++#define DRM_IOCTL_KWNN_BO_MMAP_OFFSET \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_KWNN_BO_MMAP_OFFSET, struct drm_kwnn_bo_mmap_offset)
 +
 +#if defined(__cplusplus)
 +}

@@ -18,7 +18,13 @@ caller's memory, and room for a reply.
 - Buffers are named in messages by their index in the job. One with
   `DRM_KWNN_BUF_READ` is read when its message runs (WebNN copies there);
   one with `DRM_KWNN_BUF_WRITE` is filled before the job completes. A
-  buffer's size is the data's size exactly.
+  buffer's size is the data's size exactly. A buffer is any memory of
+  the caller, or a range of a buffer object (`DRM_IOCTL_KWNN_BO_CREATE`:
+  the library's `kwnn_alloc()`), which is in adjacent pages where the
+  device could have them: the host reads those in place and has the
+  browser write a tensor straight into them. A buffer must stay as it is
+  until its job is done; one the host fills may be written until then,
+  also after the file was closed.
 - The reply is JSON: `{"ok": [results]}`, one result for each message
   that has one, in order; or `{"error": {"index", "op", "name",
   "message"}}`: the index of the message that failed (-1: the job itself,
@@ -51,7 +57,7 @@ context has no id: it is the file.
 | `builder` | `id` | |
 | `input` | `b`, `id`, `name`, `desc` (MLOperandDescriptor) | |
 | `constant` | `b`, `id`, and `desc` with `buf` (a READ buffer) or `data` (a data object, consumed); or `dataType`, `value` (a scalar); or `tensor` (a constant tensor) | |
-| `call` | `b`, `name`, `args`, and `id` (one operand) or `ids` (a list of operands) | |
+| `call` | `b`, `name`, `args`, and `id` (one operand), `ids` (a list of operands) or `base` | with `base`: `{list, operands}` |
 | `describe` | `ids` (operands) | `[{dataType, shape}, ...]` |
 | `build` | `b`, `id` (the graph), `outputs` (`{name: operand}`) | `{inputs, outputs, devices, buildMs}` |
 | `tensor` | `id`, `desc` (MLTensorDescriptor); with `constant: true` also `buf` | |
@@ -75,7 +81,11 @@ context has no id: it is the file.
   `{"n": "inf" | "-inf" | "nan" | digits}` for a number JSON cannot carry
   (digits: a BigInt). Everything else goes as it is, so an option the
   browser adds needs nothing here. An operation that returns a list
-  (`split`, `gru`, `lstm`) takes `ids`, as many as it returns.
+  (`split`, `gru`, `lstm`) takes `ids`, as many as it returns. A caller
+  that cannot know how many gives `base` instead: the operands get the
+  ids from `base` on, and the result says whether the operation returned
+  a list (`list`) and what each operand is (`operands`: `{dataType,
+  shape}`), which also saves a `describe`.
 - `build` ends the builder: it and its operands are gone, the graph
   keeps the constants. `inputs` and `outputs` map names to `{dataType,
   shape}`; `devices` is `MLGraph.devices` (or null); `buildMs` the time

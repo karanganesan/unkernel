@@ -683,14 +683,32 @@ static int blur_main(int argc, char **argv)
 		return 1;
 	}
 	size_t n = (size_t)w * h * 4;
-	uint8_t *dst = malloc(n), *ref = cpu ? malloc(n) : NULL;
-	float *fin = malloc(n * sizeof(float)), *fout = malloc(n * sizeof(float));
+	uint8_t *ref = cpu ? malloc(n) : NULL;
 	kwnn *nn = open_or_exit();
+	// The picture and the result in the device's memory: the browser reads and writes them where they lie.
+	uint8_t *pic = kwnn_alloc(nn, n), *dst = kwnn_alloc(nn, n);
+	float *fin = NULL, *fout = NULL;
 	struct blur bl;
 	double t0 = now_ms(), first, best = 1e30;
 
+	if (!pic || !dst) {
+		fprintf(stderr, "kwnn: %s\n", kwnn_error(nn));
+		return 1;
+	}
+	memcpy(pic, src, n);
+	free(src);
+	src = pic;
+	t0 = now_ms();
 	if (blur_graph(nn, &bl, w, h, g, k))
 		return 1;
+	if (!bl.bytes_in)
+		fin = kwnn_alloc(nn, n * sizeof(float));
+	if (!bl.bytes_out)
+		fout = kwnn_alloc(nn, n * sizeof(float));
+	if ((!bl.bytes_in && !fin) || (!bl.bytes_out && !fout)) {
+		fprintf(stderr, "kwnn: %s\n", kwnn_error(nn));
+		return 1;
+	}
 	double built = now_ms() - t0;
 	t0 = now_ms();
 	if (blur_run(&bl, src, dst, w, h, fin, fout)) {
@@ -762,54 +780,80 @@ static int bench_main(int argc, char **argv)
 
 	printf("kwnn bench: %s, %d runs each\n", kwnn_description(nn), runs);
 	if (round && kwnn_has_operation(nn, "add")) {
-		// The cost of a job: four floats in, four out.
+		// The cost of a job: four floats in, four out, in the program's memory and in the device's.
 		kwnn_builder *b = kwnn_builder_new(nn);
 		unsigned shape[] = { 4 };
-		float x[4] = { 1, 2, 3, 4 }, y[4];
+		float mine[8] = { 1, 2, 3, 4 }, *dev = kwnn_alloc(nn, sizeof(mine));
+		double us[2] = { 0, 0 };
 		kwnn_operand in = kwnn_input(b, "x", "float32", shape, 1);
 		kwnn_graph *g = build1(b, kwnn_call(b, "add", "[%o, %o]", in, in));
 		if (!g) {
 			fprintf(stderr, "kwnn: %s\n", kwnn_error(nn));
 			return 1;
 		}
-		run1(nn, g, x, 4, y, 4);
-		for (int i = 0; i < runs; i++) {
-			double t0 = now_ms();
-			if (run1(nn, g, x, 4, y, 4))
-				return 1;
-			t[i] = now_ms() - t0;
-		}
-		printf("round trip    %.0f us (median; write, dispatch and read of 16 bytes in one job)\n", median(t, runs) * 1000);
-		kwnn_graph_free(g);
-	}
-	if (data && kwnn_has_operation(nn, "identity") && limit_has(nn, "input.dataTypes", "uint8")) {
-		for (unsigned mib = 1; mib <= 16; mib *= 4) {
-			// Bytes through the device and back, untouched.
-			kwnn_builder *b = kwnn_builder_new(nn);
-			unsigned n = mib << 20, shape[] = { n };
-			uint8_t *x = malloc(n), *y = malloc(n);
-			kwnn_operand in = kwnn_input(b, "x", "uint8", shape, 1);
-			kwnn_graph *g = build1(b, kwnn_call(b, "identity", "[%o]", in));
-			struct kwnn_io i0 = { "x", x, n }, o0 = { "y", y, n };
-			int rounds = runs < 20 ? runs : 20;
-
-			for (unsigned i = 0; i < n; i++)
-				x[i] = (uint8_t)(i * 2654435761u >> 24);
-			if (!g || kwnn_compute(g, &i0, 1, &o0, 1) || memcmp(x, y, n)) {
-				fprintf(stderr, "kwnn: %u MiB through identity: %s\n", mib, g ? "the bytes came back changed" : kwnn_error(nn));
-				return 1;
-			}
-			for (int i = 0; i < rounds; i++) {
+		// (the two kinds in turn, three times, and the best median of each: the host's own timing varies)
+		for (int pass = 0; pass < 6; pass++) {
+			int k = pass & 1;
+			float *x = k ? dev : mine;
+			if (!x)
+				continue;
+			memcpy(x, mine, 4 * sizeof(float));
+			run1(nn, g, x, 4, x + 4, 4);
+			for (int i = 0; i < runs; i++) {
 				double t0 = now_ms();
-				if (kwnn_compute(g, &i0, 1, &o0, 1))
+				if (run1(nn, g, x, 4, x + 4, 4) || x[7] != 8)
 					return 1;
 				t[i] = now_ms() - t0;
 			}
-			double ms = median(t, rounds);
-			printf("data          %2u MiB in and out in %.2f ms: %.0f MiB/s each way\n", mib, ms, mib * 2 / (ms / 1000) / 2);
+			double m = median(t, runs) * 1000;
+			us[k] = us[k] && us[k] < m ? us[k] : m;
+		}
+		printf("round trip    %.0f us (median; write, dispatch and read of 16 bytes in one job); %.0f us in the device's memory\n", us[0], us[1]);
+		kwnn_graph_free(g);
+		kwnn_free(nn, dev);
+	}
+	if (data && kwnn_has_operation(nn, "identity") && limit_has(nn, "input.dataTypes", "uint8")) {
+		for (unsigned mib = 1; mib <= 16; mib *= 4) {
+			// Bytes through the device and back, untouched: the program's memory, then the device's.
+			kwnn_builder *b = kwnn_builder_new(nn);
+			unsigned n = mib << 20, shape[] = { n };
+			kwnn_operand in = kwnn_input(b, "x", "uint8", shape, 1);
+			kwnn_graph *g = build1(b, kwnn_call(b, "identity", "[%o]", in));
+			int rounds = runs < 20 ? runs : 20;
+
+			uint8_t *mem[2][2] = { { malloc(n), malloc(n) }, { kwnn_alloc(nn, n), kwnn_alloc(nn, n) } };
+			double best[2] = { 0, 0 };
+
+			if (!g || !mem[0][0] || !mem[0][1] || !mem[1][0] || !mem[1][1]) {
+				fprintf(stderr, "kwnn: %u MiB: %s\n", mib, kwnn_error(nn));
+				return 1;
+			}
+			for (int pass = 0; pass < 4; pass++) {
+				int k = pass & 1;
+				uint8_t *x = mem[k][0], *y = mem[k][1];
+				struct kwnn_io i0 = { "x", x, n }, o0 = { "y", y, n };
+
+				for (unsigned i = 0; i < n; i++)
+					x[i] = (uint8_t)((i + pass) * 2654435761u >> 24);
+				if (kwnn_compute(g, &i0, 1, &o0, 1) || memcmp(x, y, n)) {
+					fprintf(stderr, "kwnn: %u MiB through identity: %s\n", mib, *kwnn_error(nn) ? kwnn_error(nn) : "the bytes came back changed");
+					return 1;
+				}
+				for (int i = 0; i < rounds; i++) {
+					double t0 = now_ms();
+					if (kwnn_compute(g, &i0, 1, &o0, 1))
+						return 1;
+					t[i] = now_ms() - t0;
+				}
+				double ms = median(t, rounds);
+				best[k] = best[k] && best[k] < ms ? best[k] : ms;
+			}
+			for (int k = 0; k < 2; k++)
+				printf("data          %2u MiB in and out in %6.2f ms: %4.0f MiB/s each way (%s memory)\n", mib, best[k], mib / (best[k] / 1000),
+				       k ? "the device's" : "the program's");
+			free(mem[0][0]), free(mem[0][1]);
+			kwnn_free(nn, mem[1][0]), kwnn_free(nn, mem[1][1]);
 			kwnn_graph_free(g);
-			free(x);
-			free(y);
 		}
 	}
 	if (conv && kwnn_has_operation(nn, "conv2d")) {
@@ -818,8 +862,13 @@ static int bench_main(int argc, char **argv)
 		kwnn_builder *b = kwnn_builder_new(nn);
 		unsigned shape[] = { 1, H, W, C }, fshape[] = { C, 3, 3, C }, pad[] = { 1, 1, 1, 1 };
 		size_t n = (size_t)H * W * C;
-		float *x = malloc(n * sizeof(float)), *y = malloc(n * sizeof(float)), *ref = calloc(n, sizeof(float));
+		float *x = kwnn_alloc(nn, n * sizeof(float)), *y = kwnn_alloc(nn, n * sizeof(float)), *ref = calloc(n, sizeof(float));
 		float *f = malloc((size_t)C * 9 * C * sizeof(float));
+
+		if (!x || !y) {
+			fprintf(stderr, "kwnn: %s\n", kwnn_error(nn));
+			return 1;
+		}
 		int rounds = runs < 10 ? runs : 10;
 
 		for (size_t i = 0; i < n; i++)
@@ -863,7 +912,7 @@ static int bench_main(int argc, char **argv)
 		printf("convolution   %.1f ms on the accelerator (%.2f G multiply-adds/s), %.1f ms in C on the guest's CPU: %.1f times as fast%s\n", ms,
 		       macs / ms / 1e6, cpu, cpu / ms, near(y, ref, n, 1e-2f) ? "" : "; THE RESULTS DIFFER");
 		kwnn_graph_free(g);
-		free(x), free(y), free(ref), free(f);
+		kwnn_free(nn, x), kwnn_free(nn, y), free(ref), free(f);
 	}
 	kwnn_close(nn);
 	return 0;

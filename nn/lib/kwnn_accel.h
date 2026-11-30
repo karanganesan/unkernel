@@ -9,11 +9,13 @@
  * is there only while the host can make a WebNN context. Each open file
  * is one context of the host's. Work is submitted as jobs: a command
  * stream, opaque to the kernel (the host's messages, which the user-space
- * library writes: nn/PROTOCOL.md in unkernel), with buffers of the
- * caller's memory that the host reads (constants, tensor data in) or
- * fills (tensor data out), and room for a reply. The kernel holds the
- * buffers' pages from the submit until the job has been waited for, or
- * its file is closed.
+ * library writes: nn/PROTOCOL.md in unkernel), with buffers that the host
+ * reads (constants, tensor data in) or fills (tensor data out), and room
+ * for a reply. A buffer is any memory of the caller, or a range of a
+ * buffer object: memory the device allocates and the caller maps, in
+ * adjacent pages wherever it can be, which is what the host moves fastest.
+ * A buffer must stay as it is until its job is done; the host may write
+ * one it fills until then, also when the job's file has been closed.
  *
  * This copy is the kernel's include/uapi/drm/kwnn_accel.h, with drm.h found
  * as a system header.
@@ -38,6 +40,10 @@ enum drm_kwnn_ioctl_id {
 	DRM_KWNN_SUBMIT,
 	/* Wait for a job and take its reply. */
 	DRM_KWNN_WAIT,
+	/* Create a buffer object. */
+	DRM_KWNN_BO_CREATE,
+	/* The offset to mmap() a buffer object at. */
+	DRM_KWNN_BO_MMAP_OFFSET,
 };
 
 /* What DRM_IOCTL_KWNN_DEV_QUERY answers. */
@@ -76,13 +82,16 @@ struct drm_kwnn_dev_query {
 /* The host fills the buffer (a tensor read back). */
 #define DRM_KWNN_BUF_WRITE	(1 << 1)
 
-/* A buffer of a job: memory of the caller, named in the commands by its index. */
+/*
+ * A buffer of a job, named in the commands by its index: size bytes at
+ * ptr in the caller's memory (handle 0), or at the offset ptr of the
+ * buffer object handle.
+ */
 struct drm_kwnn_buf {
 	__u64 ptr;
 	__u64 size;
 	/* DRM_KWNN_BUF_* */
 	__u32 flags;
-	/* Must be 0. */
 	__u32 handle;
 };
 
@@ -140,6 +149,28 @@ struct drm_kwnn_wait {
 	__s32 status;
 };
 
+/*
+ * A buffer object of size bytes (rounded up to pages, at most 1 GiB),
+ * zeroed. DRM_IOCTL_KWNN_BO_MMAP_OFFSET gives the offset to mmap() the
+ * device's file at (MAP_SHARED); DRM_IOCTL_GEM_CLOSE drops the handle. The
+ * memory lives while a handle, a mapping or a job has it.
+ */
+struct drm_kwnn_bo_create {
+	/* In; out: the size it has. */
+	__u64 size;
+	/* Must be 0. */
+	__u32 flags;
+	/* Out. */
+	__u32 handle;
+};
+
+struct drm_kwnn_bo_mmap_offset {
+	__u32 handle;
+	__u32 pad;
+	/* Out. */
+	__u64 offset;
+};
+
 /* A job submitted with DRM_KWNN_SUBMIT_EVENT is done: wait for it to take its reply. */
 #define DRM_KWNN_EVENT_DONE	0x80000000
 
@@ -155,6 +186,10 @@ struct drm_kwnn_event_done {
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_KWNN_SUBMIT, struct drm_kwnn_submit)
 #define DRM_IOCTL_KWNN_WAIT \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_KWNN_WAIT, struct drm_kwnn_wait)
+#define DRM_IOCTL_KWNN_BO_CREATE \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_KWNN_BO_CREATE, struct drm_kwnn_bo_create)
+#define DRM_IOCTL_KWNN_BO_MMAP_OFFSET \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_KWNN_BO_MMAP_OFFSET, struct drm_kwnn_bo_mmap_offset)
 
 #if defined(__cplusplus)
 }
