@@ -1,8 +1,8 @@
 # Guest neural networks on WebNN (kwnn)
 
 Built: the kernel's device, the host, the command stream, the C library,
-`kwbox nn` with its window, the Python binding and the page's option
-(Parts), tested on a JavaScript stand-in for WebNN (`pnpm test:nn`, `node
+`kwbox nn` with its window, the Python binding, the socket link for
+programs built on this machine and the page's option (Parts), tested on a JavaScript stand-in for WebNN (`pnpm test:nn`, `node
 test/nn/gui-check.mjs`) and on Chromium's (`node test/nn/check.mjs`, and
 the page: `node test/nn/page-check.mjs`; testing.md). Planned: the
 framework plug-ins and a GTK window (Parts planned). `test/nn/probe.mjs`
@@ -376,24 +376,30 @@ from run to run, so differences of a few percent mean nothing.
   The browser's own copies are the cost: `writeTensor()` 0.6 ms a MiB,
   a read 1.3 ms a MiB into the caller's buffer and 1.9 into a new one.
   Before buffer objects and direct reads the guest's 16 MiB took 53 ms.
-- **A job's round trip** (16 bytes in and out): 135 to 165 us against
-  125 to 145 us on the page's own (medians of runs made in turn; both
-  move by 20 us from run to run). Of it 54 to 58 us are inside the
+- **A job's round trip** (16 bytes in and out): 110 to 115 us (medians
+  of 600 in one boot; 115 to 155 for the tool's 50 in other boots),
+  against 127 to 145 us on the page's own (`probe.mjs`, three runs;
+  both move by 20 us and more from run to run). The waiting task gives the
+  browser the CPU itself and takes the interrupt where it stands (the
+  driver's `wait_us`, kernel/devices.md). When it slept instead, the
+  round trip was 125 to 140 us (four pairs run in turn in one boot,
+  each pair 15 to 25 us apart): of it 54 to 58 us inside the
   submit call, nearly all of them the browser's three calls
   (`writeTensor()`, `dispatch()`, `readTensor()`: 35 to 55 us when the
-  page makes them), then 97 to 114 us until the read resolves, and 5 us
-  until the kernel has reaped. While the browser computes the kernel
-  goes to sleep: 9 us from the submit call's return to its idle call,
-  and 15 to 18 us in that call before the thread is the browser's
-  (`poll_oneoff` in `js/core/wasi.ts`, which read the kernel's two
-  subscriptions through objects and BigInts and now reads them as
-  numbers). The browser's own round trip is longer the longer the page
-  waits between two (125 us one after the other, 170 with 100 us
-  between, 290 with 300), so what the guest's path adds to a job's
-  period it pays for twice; what it adds is this sleep and the wake,
-  which a job that is waited for cannot do without.
+  page makes them), then 97 to 114 us until the read resolved, and 5 us
+  until the kernel had reaped; on the way to sleep 9 us from the submit
+  call's return to the idle call, and 15 to 18 us in that call before
+  the thread was the browser's (`poll_oneoff` in `js/core/wasi.ts`,
+  which read the kernel's two subscriptions through objects and BigInts
+  and now reads them as numbers). The browser's own round trip is
+  longer the longer the page waits between two (125 us one after the
+  other, 170 with 100 us between, 290 with 300), so what the guest's
+  path adds to a job's period it pays for twice: the switch to the idle
+  task and back was such an addition, and the wait in the host, which
+  a job that is waited for cannot do without, is what is left.
   On Node with the stand-in, where the browser's part is next to
-  nothing, the same round trip is 13 to 19 us (28 before what follows)
+  nothing, the same round trip is 11 to 13 us (15 to 18 with the sleep,
+  28 before what follows)
   and a job that does nothing 5.5 us from the guest's ioctl to its
   return. The host's part of a compute job is 1.0 to 1.2 us (submit,
   completion and reap, timed without a kernel on a WebNN that does
@@ -408,8 +414,8 @@ from run to run, so differences of a few percent mean nothing.
   for one that does nothing, from CPU 1 of 2. The waiter now looks for
   its job before it sleeps while its file's jobs are short (the
   driver's `look_us`, kernel/devices.md): 9 to 13 us, a round trip on
-  the stand-in 63 to 65 us (92 to 113 without, 27 on CPU 0), and on
-  Chromium's WebNN 175 to 195 us (190 to 290 without, 155 to 170 on CPU
+  the stand-in 63 to 65 us (92 to 113 without, 15 to 16 on CPU 0), and on
+  Chromium's WebNN 175 to 195 us (190 to 290 without, 120 to 125 on CPU
   0; `kwbox nn bench -c 1 round`).
 - **The library on the guest's CPU.** Looking into the context's reply
   (23 KB of limits) took 8.6 ms at `kwnn_open()` and 0.6 ms for each
@@ -446,9 +452,9 @@ sources.debian.org, pkgs.alpinelinux.org.
 
 | Interface | Stock builds that load it | How a program asks for it | Plan |
 | --- | --- | --- | --- |
-| LiteRT external delegate (`tflite_plugin_create_delegate()`, `tflite_plugin_destroy_delegate()`) | pip's `ai-edge-litert` 2.4.1 (manylinux_2_27_aarch64, Python 3.10-3.14), `benchmark_model` | `load_delegate("lib.so")` into `Interpreter(..., experimental_delegates=[d])`; `--external_delegate_path` | package 6 |
+| LiteRT external delegate (`tflite_plugin_create_delegate()`, `tflite_plugin_destroy_delegate()`) | pip's `ai-edge-litert` 2.4.1 (manylinux_2_27_aarch64, Python 3.10-3.14), `benchmark_model` | `load_delegate("lib.so")` into `Interpreter(..., experimental_delegates=[d])`; `--external_delegate_path` | package 1 |
 | LiteRT backend (`LiteRtDispatchQueryInterface`, `LiteRtCompilerPluginQueryInterface`; ABI 1.0.0 since v2.4.0 of 2026-11-20) | the same wheel's `CompiledModel` | `hardware_accel=HardwareAccelerator.NPU`; found in a directory the environment names | later |
-| ONNX Runtime plugin execution provider (`CreateEpFactories`, `ReleaseEpFactory`; since 1.23 of 2025-09-25) | pip's `onnxruntime` 1.32.0 (manylinux_2_28_aarch64, Python 3.11-3.14), forky's 1.23.2; not trixie's 1.21.0 | `register_execution_provider_library(name, path)`, then `get_ep_devices()` and `add_provider_for_devices()`, or `set_provider_selection_policy(PREFER_NPU)` | package 7 |
+| ONNX Runtime plugin execution provider (`CreateEpFactories`, `ReleaseEpFactory`; since 1.23 of 2025-09-25) | pip's `onnxruntime` 1.32.0 (manylinux_2_28_aarch64, Python 3.11-3.14), forky's 1.23.2; not trixie's 1.21.0 | `register_execution_provider_library(name, path)`, then `get_ep_devices()` and `add_provider_for_devices()`, or `set_provider_selection_policy(PREFER_NPU)` | package 2 |
 | ggml backend (`GGML_BACKEND_PATH`) | llama.cpp and whisper.cpp built with `GGML_BACKEND_DL` (sid's are; trixie has neither) | an environment variable, the only one of these that needs no code | no: the interface is ggml's private one, and kwvk runs llama.cpp |
 | wasi-nn | Wasmtime, WasmEdge, WAMR | `load()` of model bytes (ONNX, TFLite, GGML, ...) | no: it takes model files, not graphs |
 
@@ -474,7 +480,7 @@ sources.debian.org, pkgs.alpinelinux.org.
 - ONNX Runtime's own WebGPU provider is such a package
   (`onnxruntime-ep-webgpu` 0.6.0, with an aarch64 wheel: Dawn on
   Vulkan), so it may already run in the guest on kwvk: untried, and the
-  bar for package 3 (Work packages, 0).
+  bar for package 2 (Work packages, 0).
 - `pywebnn` (0.5.12, the rustnn project's) is WebNN in Python on a local
   ONNX Runtime; it has no aarch64 wheel. The binding below takes the
   W3C names instead of its snake_case ones, so that the specification is
@@ -529,7 +535,7 @@ sources.debian.org, pkgs.alpinelinux.org.
     results come back, with no copy in the kernel; a buffer object is
     mostly one run, which the host needs no copy for either. PRIME, for
     tensors that are another device's dma-bufs (a camera frame of kwcam,
-    a virtio-gpu resource), comes later (Work packages, 6).
+    a virtio-gpu resource), comes later (Work packages, 5).
   - The host may write a job's buffers until it has completed the job,
     and completes every job once, also after its file was closed: pins
     and buffer objects are released only then (kernel/devices.md).
@@ -537,7 +543,11 @@ sources.debian.org, pkgs.alpinelinux.org.
     the submit, which would submit again: the ioctl returns 0 with
     status `-EINPROGRESS`, and the library waits with
     `DRM_IOCTL_KWNN_WAIT`. A submit on the host's CPU reaps at once what
-    the host finished during the call, so such a job costs no sleep.
+    the host finished during the call, so such a job costs no sleep, and
+    a task that waits there waits in place first (`wait_us`, 500 us:
+    the host gets the CPU from the task itself, with no switch to the
+    idle task and back, while nothing else could run;
+    kernel/devices.md).
     While a job is out the kernel yields to the host sooner than its 20
     ms (`kw_host_work_begin()`, kernel.md), since the job's end comes
     from the host's event loop.
@@ -1025,26 +1035,22 @@ check; 0 decides how much the plug-ins are worth:
    `blur.mjs` in Chrome with the flag on a Mac, on Windows 11 and on
    Linux with a GPU, their `--limits` output kept as test data.
    `onnxruntime-ep-webgpu` on kwvk (Guest interfaces).
-1. **A socket transport for the library** (`KWNN_LINK`), so that a
-   program built on this machine reaches a host in headless Chromium,
-   as the Vulkan ICD's relay does: what the plug-ins' checks run on.
-   Check: the tool's tests natively through the socket.
-2. **LiteRT delegate.** Check: MobileNetV2 and a segmentation model
-   (float) through `ai-edge-litert` natively by the socket and in the
+1. **LiteRT delegate.** Check: MobileNetV2 and a segmentation model
+   (float) through `ai-edge-litert` natively by the socket link and in the
    guest, top-5 and the mask against the CPU's, every node delegated;
    a model with an operator the limits lack splits and stays right; a
    model with a dynamic shape is left alone.
-3. **ONNX Runtime provider.** Check: the same through `onnxruntime`,
+2. **ONNX Runtime provider.** Check: the same through `onnxruntime`,
    with `get_ep_devices()` listing kwnn only while the node is there
    and `session.disable_cpu_ep_fallback=1` proving full coverage on
    the models that have it.
-4. **A GTK window** (The demo), once 2 or 3 gives it a model to run.
-5. **Every operation against the web-platform-tests' data**: the host
+3. **A GTK window** (The demo), once 1 or 2 gives it a model to run.
+4. **Every operation against the web-platform-tests' data**: the host
    driven through the stream in headless Chromium with the WebNN
    conformance tests' inputs and tolerances, for every operation its
    `opSupportLimits()` lists (`kwbox nn test` checks 12 kinds of graph
    against C, not each operation).
-6. **Later**, each on a measurement: quantized LiteRT models (WebNN's
+5. **Later**, each on a measurement: quantized LiteRT models (WebNN's
    `quantizeLinear` and `dequantizeLinear` around each operation, which
    Chromium's LiteRT backend fuses back into integer kernels:
    `services/webnn/tflite/README.md`); LiteRT's backend ABI; PRIME (a
@@ -1074,8 +1080,8 @@ check; 0 decides how much the plug-ins are worth:
   model files. Fallback operators would run at the host's speed, and
   it would work without WebNN. But it is a second runtime in the page,
   it serves one model format each, the guest's framework is bypassed,
-  and nothing of rule 4 is left. Worth revisiting only if package 2 or
-  3 shows models split into many pieces with the guest's CPU between
+  and nothing of rule 4 is left. Worth revisiting only if package 1 or
+  2 shows models split into many pieces with the guest's CPU between
   them.
 - **A WebGPU or wasm implementation of WebNN's operations for browsers
   without it**: a second project the size of the first. `nn.ml` is the
@@ -1189,7 +1195,7 @@ Read on 2026-11-30; licences are for what would be copied or translated.
 | What | Licence | Use |
 | --- | --- | --- |
 | W3C WebNN (`www.w3.org/TR/webnn/`, `github.com/webmachinelearning/webnn`: issues 716, 904, 940, PRs 809, 895, 923, 956, the dynamic-shape and cache explainers) | W3C Software and Document | the contract's semantics; nothing copied |
-| web-platform-tests `webnn/conformance_tests` | BSD-3-Clause | test data for package 5, fetched, not vendored |
+| web-platform-tests `webnn/conformance_tests` | BSD-3-Clause | test data for package 4, fetched, not vendored |
 | Linux `drivers/accel`, `include/uapi/drm/{ivpu,amdxdna,qaic}_accel.h` | GPL-2.0 WITH Linux-syscall-note | the uAPI's shape |
 | Linux `include/uapi/drm/{rocket,ethosu}_accel.h` | MIT | the same; `DEV_QUERY`'s form |
 | Mesa `src/gallium/frontends/teflon` | MIT | a delegate's structure, the node probe |

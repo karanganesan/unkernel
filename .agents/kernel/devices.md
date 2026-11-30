@@ -801,7 +801,19 @@ them; nn.md has the design, the command stream and the user-space side.
   pages the host could write are marked dirty at the unpin.
 - A submit on the host's CPU reaps at once (no interrupt, no sleep for
   a job the host finished during the call), and a waiting task asks the
-  host once more before it sleeps. A job the host took is bracketed with
+  host once more before it waits. On the host's CPU it then waits in
+  place, for up to `wait_us` microseconds (a module parameter,
+  `/sys/module/kwnn/parameters/wait_us`, 500; 0: never):
+  `kw_host_wait()` (asm/wasm.h, irq.c) gives the host the CPU from the
+  task itself and takes the interrupt where it stands, which a sleep
+  does through a switch to the idle task and one back. Only while the
+  task is all the CPU has to run (an interrupt that wakes another ends
+  it), no signal is pending and no park is on; then, and after
+  `wait_us`, the task sleeps as before, so a long job's waiter does not
+  count as running. A round trip on the stand-in took 15 to 18 us with
+  the sleep and 11 to 13 in place (the UP kernel; 19 to 23 and 15 to 16
+  on CPU 0 of 2), and one on Chromium's WebNN 125 to 140 and 110 to 115
+  (each pair run in turn in one boot, 2026-11-30). A job the host took is bracketed with
   `kw_host_work_begin()` and `_end()` (kernel.md, IRQs and time): its end
   is a promise on the host's thread, which a guest busy with something
   else would otherwise hold up by 20 ms. A wait that a signal or a park cycle
@@ -818,9 +830,9 @@ them; nn.md has the design, the command stream and the user-space side.
   the looking and a graph builder's calls keep it. To sleep and be woken
   on another CPU costs more than such a job takes: from CPU 1 of 2 a
   job that does nothing took 46 to 68 us without the look and 9 to 13
-  with it, a round trip on the stand-in 92 to 113 and 63 to 65 (27 on
-  CPU 0), and one on Chromium's WebNN 190 to 290 and 175 to 195 (155 to
-  170 on CPU 0; 2026-11-30). The UP kernel has none of it.
+  with it, a round trip on the stand-in 92 to 113 and 63 to 65 (15 to 16
+  on CPU 0), and one on Chromium's WebNN 190 to 290 and 175 to 195 (120
+  to 125 on CPU 0; 2026-11-30). The UP kernel has none of it.
 - A device that is detached, or a restored snapshot's, takes no new
   file (`open` answers -ENODEV) from the moment it is no longer the
   host's, before the work item has unplugged it.

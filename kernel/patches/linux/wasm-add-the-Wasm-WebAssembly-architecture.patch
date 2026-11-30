@@ -213,7 +213,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/unistd.h           |   13 +
  arch/wasm/include/asm/vmalloc.h          |    6 +
  arch/wasm/include/asm/wasi.h             |  143 +++
- arch/wasm/include/asm/wasm.h             |  142 +++
+ arch/wasm/include/asm/wasm.h             |  152 +++
  arch/wasm/include/uapi/asm/Kbuild        |    2 +
  arch/wasm/include/uapi/asm/auxvec.h      |   26 +
  arch/wasm/include/uapi/asm/bitsperlong.h |   14 +
@@ -237,7 +237,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/cpu.c                   |  196 ++++
  arch/wasm/kernel/entry.S                 |  174 ++++
  arch/wasm/kernel/head.S                  |   45 +
- arch/wasm/kernel/irq.c                   |  307 ++++++
+ arch/wasm/kernel/irq.c                   |  334 +++++++
  arch/wasm/kernel/irqflags.c              |   10 +
  arch/wasm/kernel/kwemu_stub.c            |   51 +
  arch/wasm/kernel/park.c                  | 1158 ++++++++++++++++++++++
@@ -269,7 +269,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10483 insertions(+)
+ 106 files changed, 10520 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -3706,7 +3706,7 @@ diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/wasm.h
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,152 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_WASM_H
@@ -3761,6 +3761,16 @@ new file mode 100644
 + */
 +void kw_host_work_begin(void);
 +void kw_host_work_end(void);
++/*
++ * (JSPI) For a task that waits for such work on the CPU that serves the
++ * devices: wait in the host until an interrupt is pending or the timer is
++ * due, @timeout_ns at most, and take what is pending, without a switch to
++ * the idle task and back. False, with nothing done, where the CPU has
++ * something else to run or this is no place to wait: the caller sleeps.
++ * Process context, interrupts on; the caller checks its condition and
++ * signal_pending() after each call.
++ */
++bool kw_host_wait(long long timeout_ns);
 +/* Console (fds 1 and 0). wasm_console_read() never blocks. */
 +ssize_t wasm_console_write(const u8 *buf, size_t count);
 +ssize_t wasm_console_read(u8 *buf, size_t count);
@@ -5612,7 +5622,7 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/irq.c
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,334 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Interrupts. There is no asynchronous delivery: pending "interrupts" (the
@@ -5630,6 +5640,7 @@ new file mode 100644
 +#include <linux/hardirq.h>
 +#include <linux/interrupt.h>
 +#include <linux/sched.h>
++#include <linux/sched/stat.h>
 +#include <linux/atomic.h>
 +#include <linux/export.h>
 +#include <asm/irq.h>
@@ -5829,6 +5840,32 @@ new file mode 100644
 +	if (kw_irq_due())
 +		kw_resched_take_irqs();
 +}
++
++/*
++ * A task's wait for its driver's host, in place (asm/wasm.h): what the idle
++ * loop would do once the task slept, without the two task switches. Only
++ * while this task is all the CPU has to run: an interrupt that wakes
++ * another (the tick's too) makes the next call refuse.
++ */
++bool kw_host_wait(long long timeout_ns)
++{
++	long long timer;
++
++	if (irqs_disabled() || in_interrupt() || raw_smp_processor_id() ||
++	    need_resched() || !single_task_running() ||
++	    unlikely(READ_ONCE(kw_park_final)))
++		return false;
++	if (!kw_irq_due()) {
++		timer = wasm_timer_timeout();
++		if (timer >= 0 && timer < timeout_ns)
++			timeout_ns = timer;
++		if (timeout_ns > 0)
++			wasm_idle(timeout_ns);
++	}
++	kw_resched_take_irqs();
++	return true;
++}
++EXPORT_SYMBOL_GPL(kw_host_wait);
 +
 +/* Called with interrupts disabled; the generic idle loop re-enables them. */
 +void arch_cpu_idle(void)

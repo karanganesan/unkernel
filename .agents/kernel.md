@@ -333,7 +333,10 @@ Node's `node:wasi`.
     (asm/wasm.h, traps.c): while any is out, CPU 0 yields after an eighth
     of the time since the last begin, between 250 us and the 20 ms, so a
     short job is not held up by a busy guest and a long one costs few
-    yields.
+    yields. A task that waits for such work on CPU 0 may wait in the
+    host itself, `kw_host_wait(timeout)` (irq.c): what the idle loop
+    does, without the switch to the idle task and back, and only while
+    the task is all the CPU has to run (devices.md, kwnn).
 - Every slice end reads the monotonic clock (`clock_time_get`) before
   `wasm_poll_irqs`. Worker mode's shared transport (js.md) drains its input
   rings in that import and sets the IRQ bits there, so the kernel takes

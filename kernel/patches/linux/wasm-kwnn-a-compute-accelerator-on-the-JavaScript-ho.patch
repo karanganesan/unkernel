@@ -74,9 +74,9 @@ a job takes that the host finishes in its call, as a graph builder's.
 ---
  drivers/accel/Kconfig         |   13 +
  drivers/accel/Makefile        |    1 +
- drivers/accel/kwnn.c          | 1254 +++++++++++++++++++++++++++++++++
+ drivers/accel/kwnn.c          | 1280 +++++++++++++++++++++++++++++++++
  include/uapi/drm/kwnn_accel.h |  195 +++++
- 4 files changed, 1463 insertions(+)
+ 4 files changed, 1489 insertions(+)
  create mode 100644 drivers/accel/kwnn.c
  create mode 100644 include/uapi/drm/kwnn_accel.h
 
@@ -116,7 +116,7 @@ diff --git a/drivers/accel/kwnn.c b/drivers/accel/kwnn.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/accel/kwnn.c
-@@ -0,0 +1,1254 @@
+@@ -0,0 +1,1280 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwnn: a compute accelerator on the JavaScript host's WebNN
@@ -163,7 +163,9 @@ new file mode 100644
 + *
 + * A submit on the host's CPU reaps at once what the host finished during
 + * the call, and a task that waits first asks the host itself, so such a
-+ * job costs no sleep; otherwise the task sleeps until the interrupt's reap.
++ * job costs no sleep. For any other the task first waits in place for a
++ * while (kw_host_wait(): the host gets the CPU from the task itself, while
++ * nothing else could run on it), then sleeps until the interrupt's reap.
 + * The host finishes most jobs from its event loop (a promise), which runs
 + * only when the kernel yields to it: while a job is out the CPU does that
 + * sooner than usual (kw_host_work_begin()), or a guest that is busy with
@@ -342,6 +344,14 @@ new file mode 100644
 +	struct kwnn_hjob h;
 +	struct kwnn_span spans[];
 +};
++
++/*
++ * How long a waiter on the host's CPU waits in place before it sleeps
++ * (kwnn_wait()); 0: it sleeps at once.
++ */
++static unsigned int kwnn_wait_us = 500;
++module_param_named(wait_us, kwnn_wait_us, uint, 0644);
++MODULE_PARM_DESC(wait_us, "microseconds a waiter on the host's CPU waits in place, while the CPU has nothing else to run, before it sleeps");
 +
 +#ifdef CONFIG_SMP
 +/*
@@ -829,6 +839,22 @@ new file mode 100644
 +	/* What the host has finished by now needs no interrupt. */
 +	if (!READ_ONCE(job->done) && kwnn_on_host_cpu())
 +		kwnn_service(false);
++	/*
++	 * The job's end comes from the host's event loop. To sleep for it is
++	 * a switch to the idle task, which gives the host the CPU, and one
++	 * back; while this task is all the CPU has to run it gives the CPU
++	 * itself and takes the interrupt where it stands (kw_host_wait()).
++	 * Not for long: a task that waits so is one that runs.
++	 */
++	if (!READ_ONCE(job->done) && timeout && kwnn_on_host_cpu() && READ_ONCE(kwnn_wait_us)) {
++		u64 now = ktime_get_ns(), until = now + (u64)READ_ONCE(kwnn_wait_us) * NSEC_PER_USEC;
++
++		while (now < until && !signal_pending(current) && kw_host_wait(until - now)) {
++			if (READ_ONCE(job->done))
++				return 0;
++			now = ktime_get_ns();
++		}
++	}
 +#ifdef CONFIG_SMP
 +	/*
 +	 * On another CPU the job has gone to CPU 0, which takes it within its
