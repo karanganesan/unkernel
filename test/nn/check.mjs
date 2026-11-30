@@ -34,9 +34,12 @@
 // '{"powerPreference":"high-performance"}'. --cmd runs one more command in
 // the guest. --gui WxH gives the guest a display of that size and runs the
 // tool's window on it (`kwbox nn gui`): it must blur, compute the same in C
-// with the same result, run its tests and quit; with --out its pictures
-// are kept (gui-blur.png, gui-compare.png, gui-drift.png, gui-tests.png,
-// gui-info.png). --out DIR keeps the page's log and Chrome's stderr.
+// with the same result, run its tests and quit (with --no-feature: say
+// that there is no accelerator and blur in C); it reports what a step of
+// the slider and a drifting picture's blurs took, and --verbose prints the
+// window's whole log. With --out its pictures are kept (gui-blur.png,
+// gui-compare.png, gui-drift.png, gui-tests.png, gui-info.png). --out DIR
+// keeps the page's log and Chrome's stderr.
 //
 // The browser: BIN, $CHROME, else the newest Playwright Chromium; started
 // as test/nn/probe.mjs starts it (--enable-unsafe-swiftshader: WebNN's
@@ -258,7 +261,8 @@ if (r.gui) {
 	const ahead = (r.gui.log?.match(/kwnn gui: ahead /g) ?? []).length;
 	if (steps.length) console.log(`   steps of sigma, input to blur: ${steps.join(", ")}; ${ahead} graphs built ahead`);
 	if (rates.length) console.log(`   drifting: ${mid(rates.map((x) => x[1])).toFixed(1)} blurs a second (the median of ${rates.length} counts), at best ${Math.max(...rates.map((x) => x[1])).toFixed(1)}: ${mid(rates.map((x) => x[0])).toFixed(1)} ms each`);
-	report("the window", !r.gui.error && blurs.length > 1 && rates.length > 2 && /tests passed=\d+ skipped=\d+ failed=0/.test(r.gui.log) && /cpu ms=[\d.]+ worst=[01]$/m.test(r.gui.log) && /quit after/.test(r.gui.log),
+	if (r.gui.none) report("the window, without an accelerator, blurs in C", /cpu ms=[\d.]+ worst=-1$/m.test(r.gui.log) && /quit after 0 blurs/.test(r.gui.log), /cpu ms=[\d.]+/.exec(r.gui.log)?.[0]);
+	else report("the window", !r.gui.error && blurs.length > 1 && rates.length > 2 && /tests passed=\d+ skipped=\d+ failed=0/.test(r.gui.log) && /cpu ms=[\d.]+ worst=[01]$/m.test(r.gui.log) && /quit after/.test(r.gui.log),
 		blurs.length ? `${total} blurs; one alone ${Math.min(...blurs).toFixed(1)} ms at best${keep ? `; pictures in ${out}` : ""}` : "");
 }
 if (r.stats) console.log(`   host: ${r.stats.opened} files, ${r.stats.jobs} jobs (${r.stats.failed} failed), ${r.stats.graphs} graphs built in ${r.stats.buildMs.toFixed(0)} ms, ${r.stats.dispatches} dispatches, refused: ${JSON.stringify(r.stats.refused)}` +

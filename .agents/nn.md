@@ -711,8 +711,8 @@ sources.debian.org, pkgs.alpinelinux.org.
   glibc's `libkwnn.so.1` is in Debian's library directory
   (`/usr/lib/aarch64-linux-gnu`, where plain `-lkwnn` finds it too);
   musl's is in `/usr/lib/kw/musl`, outside what a glibc's `ldconfig`
-  reads, and its `kwnn.pc` gives the program a run path. Together 92 KiB
-  of the initramfs (41 KiB gzipped, 2026-11-30). `/usr/lib/kw/rc`'s
+  reads, and its `kwnn.pc` gives the program a run path. Together 99 KiB
+  of the initramfs (43 KiB gzipped, 2026-11-30). `/usr/lib/kw/rc`'s
   kwhotplug gives `/dev/accel/accel*` mode 0666 (and the group `render`
   where the root has it), udev's default for the class, whenever the
   device comes. Checked in both images as their user: `kwbox nn test`,

@@ -150,6 +150,15 @@ async function window_(vm, [w, h]) {
 		await post(`/file/${name}.png`, await cv.convertToBlob({ type: "image/png" }));
 	};
 	const key = (code) => (vm.evdev.key(code, true), vm.evdev.key(code, false));
+	await until(/kwnn gui: ready [^\n]*\n/);
+	if (/kwnn gui: ready [^\n]*no accelerator/.test(out)) {
+		// A browser without WebNN: the window says so and blurs in C.
+		await until(/kwnn gui: cpu ms=/, 300000);
+		await shot("gui-blur");
+		key(1);
+		await p.ended;
+		return { log: out, size: /ready (\d+x\d+)/.exec(out)[1], none: true };
+	}
 	await until(/kwnn gui: blur [^\n]*\n/);
 	// Steps of the slider, after a moment in which the window builds the neighbouring graphs ahead (where a blur
 	// is quick): each blur line says how long its step took. Then back, so that the time shown is not a first run's.
