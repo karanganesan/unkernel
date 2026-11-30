@@ -316,16 +316,32 @@ from run to run, so differences of a few percent mean nothing.
   softfloat): the benchmark's 3x3 convolution of 32 channels on 128x128
   (151 M multiply-adds) takes 3.4 to 3.8 s in C in the guest, 0.04 G
   multiply-adds a second. On the accelerator it takes 6.4 to 9.7 ms:
-  350 to 570 times as fast. The blur, bytes in and out:
+  350 to 570 times as fast. The blur, bytes in and out, built the way
+  the tool's tuning picks here (folded+split: The demo), in ms:
 
-  | picture | C on the guest's CPU | accelerator | the page's own WebNN |
-  | --- | --- | --- | --- |
-  | 640x480, sigma 4 (25 taps) | 395-494 ms | 25.7 ms | 25.2 ms |
-  | 1920x1080, sigma 4 | 2535 ms | 164.8 ms | 162.5 ms |
+  | picture | C on the guest's CPU | accelerator | the same graph on the page's own WebNN | the plain graph on the page's own |
+  | --- | --- | --- | --- | --- |
+  | 640x480, sigma 4 (25 taps) | 407-450 | 8.1-9.5 | 8.5 | 26-31 |
+  | 640x480, sigma 8 (49 taps) | 616-630 | 13.5-15.7 | 13.7 | 112-116 |
+  | 1920x1080, sigma 4 | 2417 | 60.8-61.1 | 57.7 | 165-183 |
+  | 500x400, sigma 4 | 300-320 | 5.2 | 4.8 | 17 |
 
-  The two results are equal byte for byte.
-- **What the guest's path costs.** 2% on the 640x480 blur and 1% on the
-  1920x1080 one over the same graph on the page's own `navigator.ml`.
+  The results equal C's to within 1 of 255 (byte for byte where the
+  kernel is not cut).
+- **Where a blur's time went** (the plain graph, 640x480, sigma 4, 26.5
+  ms, each part measured by a graph without it, `--direct`'s way): the
+  data in and out 2.2 ms, the two casts 2.7, clamp and roundEven 1.4,
+  pad's reflection 8.5 (LiteRT's MIRROR_PAD), the two depthwise
+  convolutions 10.6. Reflection by slices costs 0.7, quantizeLinear in
+  place of clamp, roundEven and cast 0.3, and the two convolutions with
+  the pixels across as channels 3.6. A depthwise kernel longer than 25
+  taps falls off XNNPACK's single pass: 49 taps took 4 times 25's time,
+  and two convolutions of 25 and 24 taps, summed, take twice.
+- **What the guest's path costs.** Nothing that this host can show on a
+  blur waited for (the differences above are inside its noise), and
+  nothing on blurs in a row: the window, with two in flight, makes 172
+  a second of a 524x400 picture (5.8 ms each, at best 198), which is
+  the graph's own time on the page (The demo).
   Data through an `identity` graph and back, in ms (`kwbox nn bench
   data`, best median of two passes):
 
@@ -338,14 +354,23 @@ from run to run, so differences of a few percent mean nothing.
   The browser's own copies are the cost: `writeTensor()` 0.6 ms a MiB,
   a read 1.3 ms a MiB into the caller's buffer and 1.9 into a new one.
   Before buffer objects and direct reads the guest's 16 MiB took 53 ms.
-- **A job's round trip** (16 bytes in and out): 150 to 240 us against
+- **A job's round trip** (16 bytes in and out): 150 to 190 us against
   110 to 120 us on the page's own. Of it 61 to 66 us are inside the
   submit call, 48 of them the browser's three calls (`writeTensor()`
   14, `dispatch()` 27, `readTensor()` 7; decoding and parsing the
   command 4), then 93 to 135 us until the read resolves, and 7 to 9 us
-  until the kernel has reaped. A job that does nothing costs 10 us from
-  the guest's ioctl to its return, pinning 34 ns a page (Node, `nntest
-  cost`).
+  until the kernel has reaped. On Node with the stand-in, where the
+  browser's part is next to nothing, the same round trip is 31 us and a
+  job that does nothing 8 us from the guest's ioctl to its return;
+  pinning costs 34 ns a page (105 on the SMP kernel), and a job sent
+  from another CPU than 0 costs 45 us more: two wake-ups across threads,
+  to CPU 0 and back (`nntest cost`).
+- **The library on the guest's CPU.** Looking into the context's reply
+  (23 KB of limits) took 8.6 ms at `kwnn_open()` and 0.6 ms for each
+  limit asked, because skipping a JSON value walked it token by token;
+  counting brackets in one pass made the open 2 ms shorter than the
+  browser's own 6 and a limit 0.05 ms, and the tool asks its nine once
+  for a context.
 - A buffer of the program's own memory was 2 to 26 runs of pages for 16
   MiB, one of the device's 1 (kernel/devices.md, kwnn).
 - **Beside a busy guest.** WebNN's promises resolve on the kernel's
@@ -564,13 +589,15 @@ sources.debian.org, pkgs.alpinelinux.org.
   browser refuses; operations the context lacks are skipped), `bench` (a
   job's round trip and data in and out, each in the program's memory
   and in the device's, and a convolution against the same in C on the
-  guest's CPU), `blur` and `gui`, a window (The demo). Each exits 3 with
+  guest's CPU), `blur` (`-c` compares with C, `-v` says what the tuning
+  tried, `-p WAY` builds the graph one way) and `gui`, a window (The
+  demo). Each exits 3 with
   one line where there is no accelerator, but the window, which then
   blurs in C.
 - **SDK** (`createKernel({ nn })`, `vm.nn`): `true`, or `{ ml, builder,
   fake, contextOptions, maxBytes, describe, log }`. `ml` is anything of
   `navigator.ml`'s shape; `fake` puts `FakeMl` there (`js/core/nn-fake.ts`:
-  a reference implementation of 44 operations in JavaScript, for tests
+  a reference implementation of 47 operations in JavaScript, for tests
   and the CLI's `--nn`, as `usb-fake.ts` is for kwusb), made on the
   kernel's thread, so it works in worker mode, where `ml` cannot cross.
   Without the option `wasm_driver_nn_init` answers -ENODEV; with it and
@@ -684,7 +711,30 @@ image uint8 [1, H, W, 4] -> cast float32 -> pad (reflection, radius r)
 
 The two convolutions are depthwise (each channel by itself) with the 1-D
 Gaussian as their constant filter; bytes go in and come out, so 4 bytes a
-pixel cross, not 16. In the Python binding:
+pixel cross, not 16. That is the plain way to build it. The tool knows
+four more that give the same pixels (`guest/src/kwnn-tool.h`), which
+differ in:
+
+| | plain | the other ways |
+| --- | --- | --- |
+| the borders | `pad`, reflection | slices, reversed and joined (`slice`, `reverse`, `concat`), on the bytes: "sliced" |
+| a pass | 4 channels at every pixel | the pixels across it as the channels of one depthwise convolution, the picture seen as [1, H, 1, 4W] (and turned for the pass along x): "folded" |
+| a long kernel | one convolution | a sum of convolutions of at most 25 taps, each over its own rows: "+split" |
+| back to bytes | `clamp`, `roundEven`, `cast` | `quantizeLinear` with scale 1, which rounds to even and saturates |
+
+Which is fastest is the device's affair, so the tool measures: the first
+blur on a context builds each way the context takes for a picture of at
+most 256x256, runs it five times and keeps the fastest (`blur_tune()`,
+once for kernels up to 25 taps and once for longer ones; 0.1 to 0.8 s
+here), then builds that one for the picture; `kwbox nn blur -v` says
+what each took, `-p WAY` builds one. On Chromium's LiteRT (XNNPACK, 2
+threads) folded+split wins, 3 times as fast as plain at 25 taps and 7
+at 49 (Measured through the guest); on the SDK's stand-in plain does,
+its `pad` being the cheap part. What a GPU or an NPU prefers is not
+known here, which is why nothing is assumed: a way a context refuses is
+skipped, and one that is slower there is not picked.
+
+The plain way in the Python binding:
 
 ```python
 import kwnn                                # kwnn.NoDevice without the node
@@ -725,17 +775,25 @@ What shows it, all programs in the guest:
   tool's tests, a line each) and **Info** (the device, the data types,
   every operation). Each blur is a job not waited for, its event taken
   with `poll()` beside the input devices. Without an accelerator it says
-  so, with the reason, and blurs in C. It lays itself out for the
+  so, with the reason, and blurs in C. While the picture drifts two
+  blurs are in flight (the next is sent before the last has come back:
+  WebNN runs them in the order sent, and the accelerator never waits for
+  the window's own drawing), only the pictures and the text under them
+  are drawn again, and the graphs of the last six kernels are kept, so a
+  sigma seen before needs no build. It lays itself out for the
   display it finds (the page's is its Display window's size, a phone's
   included): the picture's size from the room, the text at twice the
   size from 1000 pixels of width on, and what it says under the slider
   flowed into the width, with the room for the most it says kept from
   the start, so nothing moves later (checked at 390x700, 640x480,
-  1012x633 and 1280x720). On Chromium's WebNN a 500x400 blur took 15 to
-  18 ms and the drift ran at 54 frames a second, 12 times as fast as the
-  253 ms in C (2026-11-30, `node test/nn/check.mjs --gui 1280x720`); on
-  the page, the launcher's tile opens it (`node test/nn/page-check.mjs`:
-  a 264x284 blur in 18 ms in a 568x426 Display window).
+  1012x633 and 1280x720). On Chromium's WebNN a 524x400 picture drifts
+  at 172 blurs a second (5.8 ms each, at best 198), and one blur waited
+  for takes 9 to 11 ms against 300 to 320 ms in C (2026-11-30, `node
+  test/nn/check.mjs --gui 1280x720`). With the plain graph, one blur in
+  flight and the whole window drawn for every one it was 54 a second;
+  the graph alone brought it to 87, where the window's drawing was the
+  limit. On the page, the launcher's tile opens it (`node
+  test/nn/page-check.mjs`, a 568x426 Display window).
 - Planned: a GTK 4 window in Python (`nn/demo/blur.py`, PyGObject, on the
   page's Wayland desktop) with a picture or the camera (`/dev/video0`,
   kwcam), and later background blur: a segmentation model through LiteRT
@@ -845,6 +903,17 @@ check; 0 decides how much the plug-ins are worth:
 - **Keeping a program's pages pinned between jobs** (a cache by address):
   pinning is 34 ns a page, and a mapping that changed under the cache
   would need an MMU notifier. A buffer object is the stable form.
+
+- **For the blur's graph** (each measured on Chromium's LiteRT, 640x480,
+  sigma 4, against the depthwise convolutions' 16.9 ms without padding):
+  a dense convolution over the four channels with zeros across them, for
+  XNNPACK's fast dense kernels (22.0 ms: four times the multiply-adds
+  cost more than the kernels gain); each channel as an image of its own
+  by a transpose to [4, H, W, 1] (59 ms); `dequantizeLinear` for the way
+  in (as slow as `cast`, 1.4 ms: only the way out has a fast kernel);
+  the transpose on the bytes instead of the floats (2.2 ms a transpose
+  on uint8, next to nothing on float32); only the pass along y folded
+  (12.0 ms against 8.7 with both).
 
 ## Open questions
 

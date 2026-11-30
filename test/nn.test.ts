@@ -117,7 +117,7 @@ describe("kwnn", { skip: noDriver }, () => {
 				assert.ok(s.graphs >= 9 && s.device!.submitted === s.device!.completed, JSON.stringify(s));
 				const info = await vm.exec("kwbox", ["nn", "info"]);
 				assert.match(info.stdout, /^device +\/dev\/accel\/accel\d+ \(kwnn 1\.0\.0: WebNN accelerator of the JavaScript host\)$/m);
-				assert.match(info.stdout, /^host +FakeMl \(JavaScript, 44 operations\)$/m);
+				assert.match(info.stdout, /^host +FakeMl \(JavaScript, 47 operations\)$/m);
 				assert.match(info.stdout, /^data types .*float32 \(32 bits\).* int64 \(64 bits\)/m);
 			} finally {
 				vm.stop();
@@ -132,10 +132,21 @@ describe("kwnn", { skip: noDriver }, () => {
 			const r = await vm.exec("kwbox", ["nn", "blur", "-c", "-s", "2.5", "test:96x64", "/tmp/out.ppm"]);
 			t.diagnostic(r.stdout);
 			assert.equal(r.exitCode, 0, r.stdout + r.stderr);
-			assert.match(r.stdout, /^96x64, sigma 2\.5 \(17 taps\), padding reflection, bytes in, bytes out, on cpu$/m);
+			assert.match(r.stdout, /^96x64, sigma 2\.5 \(17 taps\), graph (plain|sliced|folded)(\+split)?, padding reflection, bytes in, bytes out, on cpu$/m);
 			assert.match(r.stdout, /the pictures differ by at most [01] of 255/);
 			const out = await vm.exec("sh", ["-c", "head -c 13 /tmp/out.ppm; wc -c < /tmp/out.ppm"]);
 			assert.equal(out.stdout, `P6\n96 64\n255\n${13 + 96 * 64 * 3}\n`);
+			// Each way of building the graph, with a kernel long enough to be cut (55 taps): the same pixels.
+			for (const way of ["plain", "sliced", "folded", "sliced+split", "folded+split"]) {
+				const w = await vm.exec("kwbox", ["nn", "blur", "-c", "-p", way, "-s", "9", "test:128x96", "/tmp/way.ppm"]);
+				assert.equal(w.exitCode, 0, `${way}: ${w.stdout}${w.stderr}`);
+				assert.match(w.stdout, new RegExp(`^128x96, sigma 9 \\(55 taps\\), graph ${way.replace("+", "\\+")}, padding reflection, bytes in, bytes out, on cpu$`, "m"), w.stdout);
+				assert.match(w.stdout, /the pictures differ by at most [01] of 255/, `${way}: ${w.stdout}`);
+			}
+			// What the tuning tried is said, and a way that is none is a usage error.
+			const v = await vm.exec("kwbox", ["nn", "blur", "-v", "-s", "9", "test:128x96", "/tmp/way.ppm"]);
+			assert.match(v.stdout, /^tuned +in [\d.]+ ms on a 128x96 picture: folded\+split [\d.]+ ms, sliced\+split [\d.]+ ms, folded [\d.]+ ms, sliced [\d.]+ ms, plain [\d.]+ ms$/m, v.stdout);
+			assert.equal((await vm.exec("kwbox", ["nn", "blur", "-p", "fast", "test:16x16", "/tmp/way.ppm"])).exitCode, 2);
 		} finally {
 			vm.stop();
 		}

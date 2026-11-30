@@ -1855,7 +1855,7 @@ parts that are easy to get wrong.
   completes a job only when nothing writes for it any more, also after
   its file was closed (`abort()`), since the kernel frees the memory
   when it has reaped the job.
-- `FakeMl` (`nn-fake.ts`, `nn: { fake: true }`, the CLI's `--nn`): 44
+- `FakeMl` (`nn-fake.ts`, `nn: { fake: true }`, the CLI's `--nn`): 47
   operations in JavaScript with WebNN's shapes and errors, for tests and
   for Node, which has no WebNN; made on the kernel's thread, so it works
   in worker mode. `pnpm test:nn` (testing.md).

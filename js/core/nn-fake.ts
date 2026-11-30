@@ -6,7 +6,7 @@
 // WebNN; with it the kernel's driver, the guest's library and the demo run
 // end to end there.
 //
-// It is not WebNN: 44 operations of the 95, on float32, int32, uint32,
+// It is not WebNN: 47 operations of the 95, on float32, int32, uint32,
 // int8, uint8 and int64 (computed in doubles: exact up to 2^53), with
 // WebNN's shapes, broadcasting, layouts and refusals as far as its tests
 // and the demo need them. What it lacks it says the way a browser does:
@@ -28,6 +28,9 @@ const ARRAYS: Record<string, { new (n: number): TypedArray; new (b: ArrayBuffer)
 const ALL = Object.keys(ARRAYS);
 const FLOAT = ["float32"];
 const NUMERIC = ["float32", "int32", "uint32", "int8", "uint8", "int64"];
+/** The types quantizeLinear gives and dequantizeLinear takes, with their ranges. */
+const QUANT = ["int8", "uint8", "int32"];
+const QUANT_RANGE: Record<string, [number, number]> = { int8: [-128, 127], uint8: [0, 255], int32: [-(2 ** 31), 2 ** 31 - 1] };
 
 interface Desc {
 	dataType: string;
@@ -531,6 +534,42 @@ const OPS: Record<string, OpSpec> = {
 			return [r];
 		},
 	},
+	reverse: {
+		limits: single(ALL),
+		run: ([a], attrs) => {
+			const axes = attrs.axes as number[], shape = a!.shape, st = strides(shape);
+			const r = new Float64Array(a!.data.length);
+			for (let i = 0; i < r.length; i++) {
+				let k = 0;
+				for (let d = 0; d < shape.length; d++) {
+					const c = Math.floor(i / st[d]!) % shape[d]!;
+					k += (axes.includes(d) ? shape[d]! - 1 - c : c) * st[d]!;
+				}
+				r[i] = a!.data[k]!;
+			}
+			return [r];
+		},
+	},
+	// clamp(roundEven(input / scale) + zeroPoint) in zeroPoint's type, and back: (input - zeroPoint) * scale
+	quantizeLinear: {
+		limits: { input: lim(FLOAT), scale: lim(FLOAT), zeroPoint: lim(QUANT), output: lim(QUANT) },
+		run: ([a, scale, zero], _attrs, [out]) => {
+			const n = count(out!.shape), r = new Float64Array(n);
+			const is = broadcastIndex(scale!.shape, out!.shape), iz = broadcastIndex(zero!.shape, out!.shape);
+			const [lo, hi] = QUANT_RANGE[out!.dataType]!;
+			for (let i = 0; i < n; i++) r[i] = Math.min(hi, Math.max(lo, roundEven(a!.data[i]! / scale!.data[is[i]!]!) + zero!.data[iz[i]!]!));
+			return [r];
+		},
+	},
+	dequantizeLinear: {
+		limits: { input: lim(QUANT), scale: lim(FLOAT), zeroPoint: lim(QUANT), output: lim(FLOAT) },
+		run: ([a, scale, zero], _attrs, [out]) => {
+			const n = count(out!.shape), r = new Float64Array(n);
+			const is = broadcastIndex(scale!.shape, out!.shape), iz = broadcastIndex(zero!.shape, out!.shape);
+			for (let i = 0; i < n; i++) r[i] = Math.fround((a!.data[i]! - zero!.data[iz[i]!]!) * scale!.data[is[i]!]!);
+			return [r];
+		},
+	},
 	concat: {
 		limits: { inputs: lim(ALL, 1), output: lim(ALL, 1) },
 		run: (ins, attrs, [out]) => {
@@ -648,6 +687,22 @@ const OPS: Record<string, OpSpec> = {
 			const st = strides(a!.shape), fl = String(attrs.filterLayout);
 			const fo = fl.indexOf("o"), fh = fl.indexOf("h"), fw = fl.indexOf("w"), fi = fl.indexOf("i"), fst = strides(f!.shape);
 			const ost = strides(out!.shape), r = new Float64Array(count(out!.shape));
+			// A depthwise convolution as the demo's blur makes them (one filter a channel, unit steps, no padding):
+			// tap by tap over whole rows, which a JavaScript engine runs many times as fast as the loop nest below.
+			if (cv.nhwc && fl === "ohwi" && groups === cv.c && cv.oc === cv.c && sh === 1 && sw === 1 && dh === 1 && dw === 1 && !(attrs.padding as Quad).some((p) => p)) {
+				const C = cv.c, rowIn = cv.w * C, rowOut = cv.ow * C, taps = cv.kh * cv.kw, ad = a!.data, weights = new Float64Array(C);
+				if (bias) for (let i = 0; i < r.length; i++) r[i] = bias.data[i % C]!;
+				for (let n = 0; n < cv.n; n++)
+					for (let i = 0; i < cv.kh; i++)
+						for (let j = 0; j < cv.kw; j++) {
+							for (let c = 0; c < C; c++) weights[c] = f!.data[c * taps + i * cv.kw + j]!;
+							for (let y = 0; y < cv.oh; y++) {
+								let src = n * st[0]! + (y + i) * rowIn + j * C, dst = n * ost[0]! + y * rowOut;
+								for (let x = 0; x < cv.ow; x++) for (let c = 0; c < C; c++) r[dst++]! += ad[src++]! * weights[c]!;
+							}
+						}
+				return [r];
+			}
 			for (let n = 0; n < cv.n; n++)
 				for (let o = 0; o < cv.oc; o++) {
 					const g = Math.floor(o / ocg), b0 = bias ? bias.data[o]! : 0;
@@ -906,6 +961,38 @@ export class FakeGraphBuilder implements MlBuilderLike {
 			return Math.ceil(n / steps[d]!);
 		});
 		return this.#node("slice", [x], { starts: st, strides: steps }, [{ dataType: x.dataType, shape }])[0]!;
+	}
+
+	reverse(a: unknown, options: Record<string, unknown> = {}): MlOperandLike {
+		this.#open("reverse");
+		const x = this.#mine(a, options.label);
+		const axes = (options.axes as number[] | undefined) ?? [...Array(x.shape.length).keys()];
+		if (!Array.isArray(axes) || axes.some((ax) => !Number.isInteger(ax) || ax < 0 || ax >= x.shape.length) || new Set(axes).size !== axes.length)
+			throw typeError(options.label, `The values in axes must be in the range [0, ${x.shape.length - 1}], each once.`);
+		return this.#node("reverse", [x], { axes }, [{ dataType: x.dataType, shape: [...x.shape] }])[0]!;
+	}
+
+	quantizeLinear(a: unknown, scale: unknown, zeroPoint: unknown, options: Record<string, unknown> = {}): MlOperandLike {
+		return this.#quantize("quantizeLinear", a, scale, zeroPoint, options);
+	}
+
+	dequantizeLinear(a: unknown, scale: unknown, zeroPoint: unknown, options: Record<string, unknown> = {}): MlOperandLike {
+		return this.#quantize("dequantizeLinear", a, scale, zeroPoint, options);
+	}
+
+	#quantize(op: string, a: unknown, scale: unknown, zeroPoint: unknown, options: Record<string, unknown>): MlOperandLike {
+		this.#open(op);
+		const x = this.#mine(a, options.label), s = this.#mine(scale, options.label), z = this.#mine(zeroPoint, options.label);
+		this.#type(x, "input", op, "input", options.label);
+		this.#type(s, "scale", op, "scale", options.label);
+		this.#type(z, "zeroPoint", op, "zeroPoint", options.label);
+		if (op === "dequantizeLinear" && x.dataType !== z.dataType) throw typeError(options.label, "The data type of input and zeroPoint must be the same.");
+		// (as Chromium has it: the ranks equal, each dimension the input's or 1)
+		for (const [what, v] of [["scale", s], ["zeroPoint", z]] as const) {
+			if (v.shape.length !== x.shape.length) throw typeError(options.label, `The rank of ${what} is not equal to the rank of input.`);
+			if (v.shape.some((d, i) => d !== 1 && d !== x.shape[i])) throw typeError(options.label, `The shape of ${what} is not broadcastable to the shape of input.`);
+		}
+		return this.#node(op, [x, s, z], {}, [{ dataType: op === "quantizeLinear" ? z.dataType : "float32", shape: [...x.shape] }])[0]!;
 	}
 
 	pad(a: unknown, beginningPadding: unknown, endingPadding: unknown, options: Record<string, unknown> = {}): MlOperandLike {

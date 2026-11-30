@@ -145,8 +145,8 @@ try {
 
 	at = g.log.length;
 	await g.key(KEY.SPACE);
-	await g.line(/(kwnn gui: blur [^\n]*\n){3}/, at);
-	report("Space: the picture drifts, blur after blur", true);
+	const rate = await g.line(/(?:kwnn gui: blur [^\n]* fps=[\d.]+\n){2}kwnn gui: blur [^\n]* ms=([\d.]+) fps=([\d.]+)\n/, at);
+	report("Space: the picture drifts, blur after blur", Number(rate[2]) > 0, `${rate[2]} blurs a second, ${rate[1]} ms each`);
 	await g.key(KEY.SPACE);
 
 	at = g.log.length;

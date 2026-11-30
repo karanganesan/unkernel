@@ -19,11 +19,17 @@
  *                               (MiB/s), and a convolution against the
  *                               same one in C on the guest's CPU; all
  *                               three, or the ones named
- *   kwnn blur [-s SIGMA] [-c] IN.ppm OUT.ppm
+ *   kwnn blur [-s SIGMA] [-c] [-p WAY] [-v] IN.ppm OUT.ppm
  *                               a Gaussian blur of a picture (binary PPM)
  *                               as a WebNN graph; -c also runs it in C on
  *                               the guest's CPU and compares. IN may be
- *                               test:WxH, a generated picture
+ *                               test:WxH, a generated picture. The graph
+ *                               is built the way that runs fastest on
+ *                               this device, found by trying the ways on
+ *                               a small picture (-v says what each took);
+ *                               -p builds one of them: plain, sliced,
+ *                               folded, sliced+split, folded+split
+ *                               (kwnn-tool.h)
  *
  *   kwnn gui [...]              a window with the blur, the tests and the
  *                               device's description (kwnn-gui.c; in kwbox,
@@ -463,13 +469,19 @@ static int test_main(void)
 static int blur_main(int argc, char **argv)
 {
 	double sigma = 4;
-	int cpu = 0, w = 0, h = 0, k, arg = 1;
+	int cpu = 0, verbose = 0, w = 0, h = 0, k, arg = 1;
+	const struct blur_plan *way = NULL;
+	struct blur_tuning tuning = { 0 };
 
 	for (; arg < argc && argv[arg][0] == '-' && argv[arg][1]; arg++) {
 		if (!strcmp(argv[arg], "-s") && arg + 1 < argc)
 			sigma = atof(argv[++arg]);
 		else if (!strcmp(argv[arg], "-c"))
 			cpu = 1;
+		else if (!strcmp(argv[arg], "-v"))
+			verbose = 1;
+		else if (!strcmp(argv[arg], "-p") && arg + 1 < argc && (way = blur_plan_named(argv[arg + 1])))
+			arg++;
 		else
 			return 2;
 	}
@@ -501,7 +513,7 @@ static int blur_main(int argc, char **argv)
 	free(src);
 	src = pic;
 	t0 = now_ms();
-	if (blur_graph(nn, &bl, w, h, g, k))
+	if (blur_graph(nn, &bl, w, h, g, k, &tuning, way))
 		return 1;
 	if (!bl.bytes_in)
 		fin = kwnn_alloc(nn, n * sizeof(float));
@@ -511,7 +523,7 @@ static int blur_main(int argc, char **argv)
 		fprintf(stderr, "kwnn: %s\n", kwnn_error(nn));
 		return 1;
 	}
-	double built = now_ms() - t0;
+	double built = now_ms() - t0 - tuning.ms;
 	t0 = now_ms();
 	if (blur_run(&bl, src, dst, w, h, fin, fout)) {
 		fprintf(stderr, "kwnn: %s\n", kwnn_error(nn));
@@ -527,9 +539,19 @@ static int blur_main(int argc, char **argv)
 		double t = now_ms() - t0;
 		best = t < best ? t : best;
 	}
-	printf("%dx%d, sigma %g (%d taps), padding %s, %s in, %s out, on %s\n", w, h, sigma, k, bl.padding,
+	printf("%dx%d, sigma %g (%d taps), graph %s, padding %s, %s in, %s out, on %s\n", w, h, sigma, k, blur_plan_name(&bl.plan), bl.padding,
 	       bl.bytes_in ? "bytes" : "float32", bl.bytes_out ? "bytes" : "float32",
 	       *kwnn_graph_devices(bl.graph) ? kwnn_graph_devices(bl.graph) : "the host's choice");
+	if (tuning.ntried && (verbose || tuning.ntried > 1)) {
+		printf("tuned         in %.1f ms on a %dx%d picture:", tuning.ms, tuning.probe_w, tuning.probe_h);
+		for (unsigned i = 0; i < tuning.ntried; i++) {
+			if (tuning.tried[i].ms < 0)
+				printf("%s %s refused", i ? "," : "", blur_plan_name(&tuning.tried[i].plan));
+			else
+				printf("%s %s %.1f ms", i ? "," : "", blur_plan_name(&tuning.tried[i].plan), tuning.tried[i].ms);
+		}
+		printf("\n");
+	}
 	printf("accelerator   build %.1f ms (%.1f ms in the browser), first run %.1f ms, then %.1f ms\n", built,
 	       kwnn_graph_build_ms(bl.graph), first, best);
 	if (cpu) {
@@ -738,6 +760,6 @@ int main(int argc, char **argv)
 		return kwnn_gui_main(argc - 1, argv + 1);
 #endif
 	if (r == 2)
-		fprintf(stderr, "usage: kwnn [info [-v | --limits] | test | bench [-n RUNS] [round] [data] [conv] | blur [-s SIGMA] [-c] IN.ppm|test:WxH OUT.ppm | gui [--log] [--size WxH] [PICTURE.ppm]]\n");
+		fprintf(stderr, "usage: kwnn [info [-v | --limits] | test | bench [-n RUNS] [round] [data] [conv] | blur [-s SIGMA] [-c] [-p WAY] [-v] IN.ppm|test:WxH OUT.ppm | gui [--log] [--size WxH] [PICTURE.ppm]]\n");
 	return r;
 }

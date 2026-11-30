@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Karan Ganesan <hey@karanganesan.com>
 // The blur demo's graph on WebNN in a headless Chrome on this host, with no
-// guest: what .agents/nn.md's demo sends through the device, run directly
-// on navigator.ml to show that the graph works and what it costs.
+// guest: the plain way of what .agents/nn.md's demo sends through the
+// device (the guest's tool knows faster ways and picks by measuring:
+// guest/src/kwnn-tool.h, which test/nn/check.mjs --direct runs on the page
+// too), run directly on navigator.ml to show that the graph works and what
+// it costs.
 //
 //   node test/nn/blur.mjs [--image FILE] [--size WxH] [--sigma S] [--out DIR]
 //        [--browser BIN] [--flags "FLAG ..."] [--runs N]

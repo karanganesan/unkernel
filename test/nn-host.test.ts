@@ -740,6 +740,48 @@ test("nn: the demo's blur graph", async () => {
 	assert.ok(worst <= 1, `off by ${worst}`);
 });
 
+test("nn: the stand-in's reverse and quantize operations, and its quick depthwise convolution", async () => {
+	const m = machine();
+	await m.context();
+	const f32 = (...v: number[]) => new Float32Array(v);
+	const res = await m.run(1, [
+		{ op: "builder", id: 1 },
+		{ op: "input", b: 1, id: 2, name: "x", desc: { dataType: "float32", shape: [1, 2, 3, 1] } },
+		{ op: "call", b: 1, id: 3, name: "reverse", args: [$(2), { axes: [2] }] },
+		{ op: "constant", b: 1, id: 4, desc: { dataType: "float32", shape: [1, 1, 1, 1] }, buf: 0 },
+		{ op: "constant", b: 1, id: 5, desc: { dataType: "uint8", shape: [1, 1, 1, 1] }, buf: 1 },
+		// 2.5 and 3.5 round to the even neighbour, 300 saturates, -4 does too
+		{ op: "call", b: 1, id: 6, name: "quantizeLinear", args: [$(3), $(4), $(5)] },
+		{ op: "call", b: 1, id: 7, name: "dequantizeLinear", args: [$(6), $(4), $(5)] },
+		{ op: "build", b: 1, id: 8, outputs: { q: 6, back: 7, turned: 3 } },
+		{ op: "compute", graph: 8, inputs: { x: 2 }, outputs: { q: 3, back: 4, turned: 5 } },
+	], [{ read: f32(1) }, { read: new Uint8Array([0]) }, { read: f32(2.5, 300, -4, 3.5, 7.4, 0) }, { write: 6 }, { write: 24 }, { write: 24 }]);
+	assert.deepEqual(asF32(res.bytes(5)), [-4, 300, 2.5, 0, 7.400000095367432, 3.5]);
+	assert.deepEqual([...res.bytes(3)], [0, 255, 2, 0, 7, 4]);
+	assert.deepEqual(asF32(res.bytes(4)), [0, 255, 2, 0, 7, 4]);
+	// scale and zeroPoint of another rank are refused, as Chromium refuses them
+	await assert.rejects(m.run(1, [
+		{ op: "builder", id: 20 },
+		{ op: "input", b: 20, id: 21, name: "x", desc: { dataType: "float32", shape: [1, 2] } },
+		{ op: "constant", b: 20, id: 22, desc: { dataType: "float32", shape: [1] }, buf: 0 },
+		{ op: "constant", b: 20, id: 23, desc: { dataType: "uint8", shape: [1] }, buf: 1 },
+		{ op: "call", b: 20, id: 24, name: "quantizeLinear", args: [$(21), $(22), $(23)] },
+	], [{ read: f32(1) }, { read: new Uint8Array([0]) }]), /rank of scale/);
+	// A depthwise convolution with a bias, as the loop nest and as the quick path (one filter a channel, no padding) compute it.
+	const conv = async (ctx: number, padding: number[]) => (await m.run(ctx, [
+		{ op: "builder", id: 1 },
+		{ op: "input", b: 1, id: 2, name: "x", desc: { dataType: "float32", shape: [1, 3, 4, 2] } },
+		{ op: "constant", b: 1, id: 3, desc: { dataType: "float32", shape: [2, 2, 2, 1] }, buf: 0 },
+		{ op: "constant", b: 1, id: 4, desc: { dataType: "float32", shape: [2] }, buf: 1 },
+		{ op: "call", b: 1, id: 5, name: "conv2d", args: [$(2), $(3), { inputLayout: "nhwc", filterLayout: "ohwi", groups: 2, bias: $(4), padding }] },
+		{ op: "call", b: 1, id: 6, name: "slice", args: [$(5), [0, padding[0]!, padding[2]!, 0], [1, 2, 3, 2]] },
+		{ op: "build", b: 1, id: 7, outputs: { y: 6 } },
+		{ op: "compute", graph: 7, inputs: { x: 2 }, outputs: { y: 3 } },
+	], [{ read: f32(1, 2, 3, 4, 0.5, -1, 2, 0.25) }, { read: f32(10, -10) }, { read: Float32Array.from({ length: 24 }, (_v, i) => (i * 7) % 11) }, { write: 48 }])).bytes(3);
+	await m.context(2);
+	assert.deepEqual(asF32(await conv(1, [0, 0, 0, 0])), asF32(await conv(2, [1, 1, 1, 1])));
+});
+
 test("nn: FakeGraphBuilder is what operationsOf() expects of a builder", () => {
 	// Every operation in the limits is an own method of the prototype, and the other way round.
 	const limits = new FakeContext(new FakeMl(), undefined).opSupportLimits();

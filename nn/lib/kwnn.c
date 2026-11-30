@@ -25,7 +25,7 @@
 //   KWNN_DEVICE   the device file (default: the first /dev/accel/accel*
 //                 whose driver is kwnn)
 //   KWNN_OPTIONS  MLContextOptions (JSON) for kwnn_open(NULL)
-//   KWNN_DEBUG    1: every job and its reply on stderr
+//   KWNN_DEBUG    1: every job and its reply on stderr, with the ms since the context was opened
 
 #define _GNU_SOURCE
 #include "kwnn.h"
@@ -177,32 +177,24 @@ static const char *js_skip(const char *p, const char *e)
 		return NULL;
 	}
 	if (*p == '{' || *p == '[') {
-		char close = *p == '{' ? '}' : ']';
-		p = js_ws(p + 1, e);
-		if (p < e && *p == close)
-			return p + 1;
-		for (;;) {
-			if (close == '}') {
-				p = js_skip(p, e);
-				if (!p)
+		// The bracket that closes it: counted in one pass, strings stepped over. What lies between is not
+		// checked (the text is the host's own), which is what makes a 23 KB reply quick to look into.
+		for (int depth = 0; p < e; p++) {
+			char c = *p;
+
+			if (c == '"') {
+				for (p++; p < e && *p != '"'; p++)
+					if (*p == '\\')
+						p++;
+				if (p >= e)
 					return NULL;
-				p = js_ws(p, e);
-				if (p >= e || *p != ':')
-					return NULL;
-				p++;
-			}
-			p = js_skip(p, e);
-			if (!p)
-				return NULL;
-			p = js_ws(p, e);
-			if (p >= e)
-				return NULL;
-			if (*p == close)
+			} else if (c == '{' || c == '[') {
+				depth++;
+			} else if ((c == '}' || c == ']') && !--depth) {
 				return p + 1;
-			if (*p != ',')
-				return NULL;
-			p++;
+			}
 		}
+		return NULL;
 	}
 	while (p < e && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t')
 		p++;
@@ -422,9 +414,12 @@ struct kwnn_region {
 	uint32_t handle;
 };
 
+static int64_t now_ns(void);
+
 struct kwnn {
 	int fd;
 	int debug;
+	int64_t opened;	/* when, for the debug lines' times */
 	int accelerated;
 	char path[64];
 	char err[512];
@@ -588,7 +583,7 @@ static const char *job_reply(kwnn *nn, int status, unsigned len)
 	}
 	nn->reply[len] = 0;
 	if (nn->debug)
-		fprintf(stderr, "kwnn: < %.2000s\n", nn->reply);
+		fprintf(stderr, "kwnn: %9.3f < %.2000s\n", (now_ns() - nn->opened) / 1e6, nn->reply);
 	e = nn->reply + len;
 	if (js_get(nn->reply, e, "error", &v, &ve)) {
 		char op[64] = "", name[64] = "", message[384] = "";
@@ -653,7 +648,7 @@ static const char *job_run(kwnn *nn, const char *cmd, size_t len, const struct d
 		return NULL;
 	s.reply = (uintptr_t)nn->reply;
 	if (nn->debug)
-		fprintf(stderr, "kwnn: > %.2000s (%u buffers)\n", cmd, nbufs);
+		fprintf(stderr, "kwnn: %9.3f > %.2000s (%u buffers)\n", (now_ns() - nn->opened) / 1e6, cmd, nbufs);
 	if (len > nn->info.max_cmd_size || nbufs > nn->info.max_bufs) {
 		set_error(nn, "a job of %zu bytes and %u buffers is more than the device takes (%u, %u)", len, nbufs, nn->info.max_cmd_size, nn->info.max_bufs);
 		return NULL;
@@ -761,6 +756,7 @@ kwnn *kwnn_open(const char *options, char *err, size_t errlen)
 		return NULL;
 	}
 	nn->debug = getenv("KWNN_DEBUG") && *getenv("KWNN_DEBUG") == '1';
+	nn->opened = now_ns();
 	nn->fd = find_device(nn->path, sizeof(nn->path));
 	if (nn->fd < 0) {
 		if (nn->fd == -ENOENT)
@@ -1500,7 +1496,7 @@ int kwnn_compute_async(kwnn_graph *g, const struct kwnn_io *inputs, unsigned nin
 		.reply_size = SMALL_REPLY, .flags = DRM_KWNN_SUBMIT_EVENT,
 	};
 	if (nn->debug)
-		fprintf(stderr, "kwnn: > %s (%u buffers, not waited for)\n", g->cmd.p, nin + nout);
+		fprintf(stderr, "kwnn: %9.3f > %s (%u buffers, not waited for)\n", (now_ns() - nn->opened) / 1e6, g->cmd.p, nin + nout);
 	if (ioctl(nn->fd, DRM_IOCTL_KWNN_SUBMIT, &s) < 0) {
 		err = -errno;
 		set_error(nn, "submit: %s", strerror(errno));

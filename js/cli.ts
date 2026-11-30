@@ -262,7 +262,7 @@ real USB device; the page attaches WebUSB devices.
 --nn gives the guest a neural network accelerator (kwnn: /dev/accel/accel0,
 which guest programs use through libkwnn; kwbox nn info says what it is). In a
 browser it is the browser's WebNN; Node has none, so here it is the SDK's
-reference in JavaScript (FakeMl: 44 operations on the CPU, slower than the
+reference in JavaScript (FakeMl: 47 operations on the CPU, slower than the
 guest's own code), which is enough to run the whole path.
 
 Interactive when stdin is a TTY (raw mode; Ctrl-] quits). With --input, the text
