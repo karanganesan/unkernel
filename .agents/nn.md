@@ -1,0 +1,766 @@
+# Guest neural networks on WebNN (kwnn)
+
+Not built: this file is the plan, with what was read and measured for it
+(2026-11-30). Of the paths below only `test/nn/probe.mjs` and
+`test/nn/blur.mjs` exist; both ask a browser's WebNN directly, with no
+guest.
+
+`createKernel({ nn: true })` in a browser whose `navigator.ml` can make a
+context would give the guest a neural network accelerator the way Linux
+has one: a compute accelerator device, `/dev/accel/accel0` (driver
+`kwnn`), a user-space driver for it, and that driver's plug-ins for the
+inference frameworks. Behind the device is the page's WebNN, i.e. the
+browser's own LiteRT, Core ML or ONNX Runtime backend on the host's CPU,
+GPU or NPU, in place of the frameworks' kernels on the guest's CPU under
+kwemu. In a browser without WebNN (most, today: WebNN, below) the guest
+has no such device and its programs run as they do now.
+
+```
+app -> LiteRT (pip's ai-edge-litert)    -> libkwnn_litert.so   an external delegate, as Mesa's libteflon.so
+app -> ONNX Runtime (pip's onnxruntime) -> libkwnn_ort.so      a plugin execution provider
+app -> kwnn.h, python3 `kwnn`, `kwbox nn`                      all of WebNN, by its own names
+    -> libkwnn.so (nn/lib): the first /dev/accel/accel* whose DRM driver is kwnn
+    -> /dev/accel/accel0 (drivers/accel/kwnn.c): a context per open file, jobs
+    -> wasm_driver_nn_* imports, IRQ 15
+    -> NnDevice, NnHost (js/core/nn.ts, on the kernel's thread in both modes)
+    -> navigator.ml: an MLContext per open file, MLGraphBuilder, MLTensor
+```
+
+## Rules
+
+Each decides something below; change one only with new facts.
+
+1. **As Linux does it.** An NPU on Linux is a device of the kernel's
+   compute accelerator class with a user-space driver that the frameworks
+   load (How Linux exposes an NPU). kwnn is that, not a socket only its
+   own programs know: the node, its permissions, its lifetime (a context
+   per open file, gone with the file) and its discovery are the kernel's.
+2. **Only where the browser allows it.** The device exists while the
+   host can make a WebNN context, and at no other time: no
+   `navigator.ml` (the flag is off, Firefox, Safari, Node), a refused
+   `createContext()`, a context lost for good or a snapshot restored
+   where there is none all mean no `/dev/accel/accel0`, which is how a
+   Linux program learns that a machine has no NPU. Nothing sniffs a
+   browser's name or version.
+3. **Nothing about WebNN is written down twice.** Which operations
+   exist, what each takes, the data types and their sizes, the context
+   options and the limits are asked of the browser when a context is
+   made and passed on as they are. The kernel driver carries bytes it
+   does not read; the host calls the builder's methods by the names the
+   guest sends; the library has no operation list. The draft is still
+   changing (WebNN, Still moving), and a table would be wrong within
+   months.
+4. **All of WebNN.** The library, its Python binding and its command
+   line expose every interface member (The whole API), so a program can
+   do in the guest whatever a page can do with `navigator.ml`. The
+   framework plug-ins are built on that, and are not the only way in.
+5. **Shown by native programs.** The demonstration is a command and a
+   GTK window in the guest, written as Linux programs are (The demo).
+   The two scripts under `test/nn/` are bench tests of the host's side.
+
+## How Linux exposes an NPU (read 2026-11-30)
+
+Read in mainline at 7.4-rc5 (`Documentation/accel/introduction.rst`,
+`drivers/accel/`, `include/uapi/drm/*_accel.h`), Mesa main at 27.0-devel
+(`src/gallium/frontends/teflon/tfl_device.c`,
+`auxiliary/pipe-loader/pipe_loader_drm.c`, docs.mesa3d.org/teflon.html)
+and systemd main (`rules.d/50-udev-default.rules.in`).
+
+- **The kernel has a class for them.** With `CONFIG_DRM_ACCEL`, a DRM
+  driver that sets `DRIVER_COMPUTE_ACCEL` (which excludes `DRIVER_RENDER`
+  and `DRIVER_MODESET`) and opens through `accel_open()` gets
+  `/dev/accel/accel*` on char major 261, `/sys/class/accel/accel*/` and
+  `/sys/kernel/debug/accel/*/`: its own nodes "to prevent the extensive
+  user-space graphic software stack from trying to use an accelerator as
+  a GPU". Six drivers: habanalabs (Gaudi), ivpu (Intel's NPU), qaic
+  (Qualcomm Cloud AI 100), amdxdna (AMD's Ryzen AI NPU), rocket
+  (Rockchip RK3588) and ethosu (Arm Ethos-U).
+- **The class gives a node, not an inference interface**: each driver
+  has its own ioctls. What they share is a shape:
+
+  | Driver | Asks what it can do | Buffers | Work | Done |
+  | --- | --- | --- | --- | --- |
+  | ivpu | `GET_PARAM` (`PARAM_CAPABILITIES`) | `BO_CREATE`, `BO_INFO`, `BO_CREATE_FROM_USERPTR` | `SUBMIT`, `CMDQ_CREATE`, `CMDQ_SUBMIT` | `BO_WAIT` |
+  | amdxdna | `GET_INFO`, `GET_ARRAY` | `CREATE_BO`, `GET_BO_INFO`, `SYNC_BO` | `CREATE_HWCTX`, `CONFIG_HWCTX`, `EXEC_CMD` | `WAIT_CMD` |
+  | ethosu | `DEV_QUERY` (type, size, pointer) | `BO_CREATE`, `BO_MMAP_OFFSET`, `CMDSTREAM_BO_CREATE` | `SUBMIT` | `BO_WAIT` |
+  | rocket | | `CREATE_BO`, `PREP_BO`, `FINI_BO` | `SUBMIT` (jobs of tasks, the buffers read and written) | `PREP_BO` |
+  | qaic | `MANAGE` | `CREATE_BO`, `MMAP_BO`, `ATTACH_SLICE_BO` | `EXECUTE_BO`, `PARTIAL_EXECUTE_BO` | `WAIT_BO` |
+
+  A query, buffers the device reads and writes (GEM objects; ivpu and
+  amdxdna also take user memory), a submit of a command stream that user
+  space compiled for that hardware (the kernel validates ethosu's), and
+  a wait. A context is the open file (ivpu, rocket) or an explicit
+  object (amdxdna). habanalabs sets `DRIVER_COMPUTE_ACCEL` alone, with
+  no GEM.
+- **The frameworks are the common layer.** "All these devices typically
+  have different runtime user-space software stacks, that are
+  tailored-made to their h/w ... Typically, the common layer in
+  user-space will be the DL frameworks" (introduction.rst). So a program
+  reaches an NPU through a plug-in of the framework it already uses:
+  - Mesa's Teflon, the vendor-neutral one: a TFLite external delegate,
+    `libteflon.so` (Debian trixie's `mesa-teflon-delegate`, arm64, in
+    `/usr/lib/teflon/`). It exports `tflite_plugin_create_delegate()` and
+    `tflite_plugin_destroy_delegate()`, opens `/dev/accel/accel0`,
+    `accel1`, ... in turn (`pipe_loader_accel_probe()`), takes the one
+    whose DRM driver name it knows (rocket, ethosu, qaic; else an etnaviv
+    render node), and returns NULL with "Couldn't open kernel device"
+    when there is none. The program names the file:
+    `load_delegate("/usr/lib/teflon/libteflon.so")`. Its tested models
+    are all quantized (uint8).
+  - The vendors': each is a library the framework is told to load (an
+    ONNX Runtime execution provider, a LiteRT delegate, an OpenVINO
+    device plug-in) over that vendor's node.
+- **Permissions**: udev's default rule is `SUBSYSTEM=="accel",
+  GROUP="render", MODE="{{GROUP_RENDER_MODE}}"`, the render nodes' group
+  and mode (0666 unless a distribution builds systemd otherwise).
+- **What Linux does not have**: an inference interface across vendors
+  (nothing like Android's NNAPI), and a registry of framework plug-ins.
+  ONNX Runtime and LiteRT load an accelerator's library when the program
+  names it and not otherwise (Guest interfaces), on every vendor's
+  hardware. kwnn inherits both; it does not invent a third way.
+
+## WebNN (2026-11-30)
+
+Read: the draft (www.w3.org/TR/webnn/), the working group's repository
+(github.com/webmachinelearning/webnn) and minutes (2026-10-26), Chromium
+at 159.0.8154.34 and on main, blink-dev's "Intent to Experiment: WebNN"
+thread, chromiumdash.appspot.com, chromestatus.com, webnn.io.
+
+- **Specification**: a W3C Candidate Recommendation Draft, republished
+  with each change (2026-11-20; the last snapshot is of 2026-01-22). The
+  working group's charter runs to 2027-04-30 and names "Q1 2027:
+  Recommendation for WebNN"; a Proposed Recommendation needs "at least
+  two independent, interoperable implementations of every feature".
+- **The interfaces**, all `[SecureContext, Exposed=(Window, Worker)]`,
+  behind the Permissions Policy feature `webnn` (default allowlist
+  `self`):
+  - `navigator.ml.createContext(options)`, or `(GPUDevice)`;
+  - `new MLGraphBuilder(context)`: `input()`, `constant()` (from a
+    buffer, a number or a constant tensor), 95 operations, `build()`,
+    once per builder;
+  - `MLContext`: `createTensor()`, `createConstantTensor()`,
+    `writeTensor()`, `dispatch()`, `readTensor()`, `opSupportLimits()`,
+    `destroy()`, `lost`, `accelerated`, and for WebGPU
+    `createExportableTensor()` and `exportToGPU()`;
+  - `MLGraph.destroy()`, `MLTensor.destroy()`.
+
+  `constant()` and `writeTensor()` copy the bytes at the call.
+  `dispatch()` returns at once and reports nothing: a result is awaited
+  through `readTensor()`, and an execution error has no channel yet
+  (issue 716). Buffers are `AllowSharedBufferSource`: "Using Uint8Array
+  regardless of the descriptor's dataType is supported as a generic way
+  of representing a slice of an ArrayBuffer, for example part of a
+  WebAssembly.Memory instance".
+- **What a context can do is asked, never known.** `opSupportLimits()`
+  lists, per operation and operand, the data types and ranks this
+  context takes. "Implementations MAY support fewer data types for
+  operands than specified, but MUST support at least the specified
+  required data types", and the required ones are only float32, float16,
+  int32, int8 and uint8: never int64, which ONNX models use for shapes
+  and indices. Device choice is a hint: "the concrete device selection
+  is left to the implementation ... no device enumeration mechanism is
+  defined".
+- **Still moving**:
+  - Context options: `deviceType` was removed in 2025 (PR 809),
+    `accelerated` added (PR 895), and an approved, unmerged PR (923)
+    replaces both with `computePolicy`; "MLContextOptions is under
+    active development, and the design is expected to change".
+    Chromium 158 has no `MLContext.accelerated` (Measured).
+  - Data types: `bfloat16` and `float8e4m3` were added on 2026-10-21 (PR
+    956); Chromium 158 lists `int4`, which the draft does not.
+  - Operations: 17 were added in 2025 (quantizeLinear, dequantizeLinear,
+    the gathers and scatters, cumulativeSum, tile, reverse, sign,
+    roundEven, isNaN, isInfinite, four logical ones); `topK` is drafted;
+    a rename dropping "2d" (`conv2d` to `conv`, the pools, `resample2d`)
+    is called resolved but has not landed (issue 904); removing `lstm`
+    and `gru` is under review (issue 689).
+  - `createConstantTensor()` may go (issue 940): the one Chromium
+    backend that had it was removed (Measured: refused).
+- **Not in it**: dynamic shapes (every dimension is a positive number;
+  an explainer of 2026-10-15, implemented "only on the ORT backend", and
+  no specification text); saving a compiled graph (an explainer:
+  `saveGraph()`, `loadGraph()`); custom operations; constants given as a
+  stream (issue 901: more than 3 times a 4 GB model's size in memory
+  while its graph is built).
+- **Where it runs.** Chromium only (Chrome, Edge), behind a flag in
+  every stable version (159 on Windows, macOS and Android, 158 on Linux,
+  2026-11-24): `chrome://flags/#web-machine-learning-neural-network`,
+  the feature `WebMachineLearningNeuralNetwork` (`default_state = false`,
+  on main too: `services/webnn/public/mojom/features.mojom`;
+  `--enable-experimental-web-platform-features` does not turn it on). An
+  origin trial was approved for 145-147, slipped twice, left Android out
+  and was disabled on 2026-03-27 over "release blocking issues"
+  (blink-dev); the working group's minutes of 2026-10-26 say
+  "tentatively targeted for version 160, pending fixes from Windows
+  platform and hardware-vendor backend teams" (160 is stable on
+  2027-01-05), and no new intent has been posted. Mozilla's position is
+  positive, with nothing in Firefox's tree (bug 2005145, an experimental
+  component on the Rust implementation rustnn, is NEW); WebKit has given
+  no position, and Safari has nothing. Node, Deno and Bun have none; the
+  JavaScript polyfill was archived in 2024 with the old `compute()`.
+- **What is behind it**, by the host (Chromium 159's `services/webnn`;
+  the DirectML backend left in 149):
+
+  | Host | Backend | Runs on |
+  | --- | --- | --- |
+  | Windows 11 24H2 and later | ONNX Runtime through Windows ML, the OpenVINO and WebGPU execution providers enabled, graphs compiled in a process of their own | CPU, GPU, Intel's NPU |
+  | macOS 14.4 and later on Apple silicon, not in a private window | Core ML | CPU; "all compute units" (GPU, Neural Engine) when asked |
+  | Linux, ChromeOS, Android, and every other case | LiteRT | CPU: XNNPACK in the page's process, min(4, (cores + 1) / 2) threads. GPU: LiteRT's WebGPU accelerator, only in Google's own Chrome builds up to 159, in every desktop build from 160 on |
+
+  Every context is made through the GPU process, which must have GL
+  (software GL counts): a headless shell from 159 on needs
+  `--enable-unsafe-swiftshader` (read, not run). Chromium still chooses
+  by the removed `deviceType` (default "cpu") and has no `accelerated`;
+  it exposes the interfaces to windows and dedicated workers only; it
+  dropped `createContext(GPUDevice)` in 146, and `exportToGPU()` works on
+  the ONNX Runtime and Core ML backends, not on LiteRT.
+- **Backends differ**: Core ML takes no int64 anywhere, ranks up to 5,
+  and prefers nchw; LiteRT is in Measured; the ONNX Runtime backend
+  takes every type up to rank 8. LiteRT keeps a graph's constants in a
+  weights file (4 GiB a graph, 8 GiB an origin, and only while the
+  temporary volume keeps 10% free); without one (a private window, or
+  refused) a constant is at most 128 MiB and a model 1.5 GiB.
+- **What it buys, by others' numbers**: Google (2026-07-09, a MacBook
+  Pro M4, LiteRT.js; wasm on the CPU, WebGPU, WebNN on Core ML):
+  EfficientNet 23.9, 4.0 and 3.1 ms; YOLO11n 129, 22 and 12 ms; Whisper
+  Base 3331, 114 and 50 ms. Intel (2024, Linux, one core): WebNN on
+  XNNPACK at about 93% of native and 1.8-4.5 times wasm with SIMD.
+- So today a guest would get the device where the user turned the flag
+  on, and later on origins in an origin trial. On a Linux host that
+  means the host's CPU at native speed, and its GPU from Chrome 160
+  (Open questions, The gain); on macOS and Windows a GPU or an NPU.
+
+## Measured (2026-11-30)
+
+`node test/nn/probe.mjs` (a page that asks `navigator.ml`; no guest, no
+SDK) in Playwright's Chromium 158 (chromium-1243), headless, on 4 vCPUs
+of a 2.1 GHz Xeon without a GPU; ranges over 3 runs.
+
+- Without `--enable-features=WebMachineLearningNeuralNetwork` there is
+  no `navigator.ml` (`--no-feature`). With it there is, on the page and
+  in a dedicated worker; 158 needs no GPU flag for it (the script passes
+  `--enable-unsafe-swiftshader` for later versions). With
+  `--disable-software-rasterizer` `createContext()` rejects ("WebNN is
+  disabled due to some unresolvable issues"): it needs the GPU process
+  even to compute on the CPU.
+- Every context runs on the CPU whatever `powerPreference` or
+  `deviceType` asks: `MLGraph.devices` is `["cpu"]`,
+  `preferredInputLayout` "nhwc". This build has no GPU accelerator
+  (WebNN, What is behind it); adding `WebNNLiteRTGpuInRenderer` with
+  SwiftShader's WebGPU changed nothing. By Chromium's rule XNNPACK has
+  2 threads on this host.
+- `opSupportLimits()`: 95 operations, which are exactly the builder's
+  methods other than `input`, `constant` and `build`; per operand its
+  data types and rank range (conv2d: float32 and float16, rank 4; add:
+  float32, float16, int32, int64, rank 0-6; gather's indices: int32,
+  uint32, int64). Inputs, constants and outputs: float32, float16, int32,
+  uint32, int64, uint64, int8, uint8, int4, rank 0-8;
+  `maxTensorByteLength` 2^31 - 1. 23 KB as JSON. float32 and float16 are
+  taken by 91 operations, int32 by 46, int64 by 37, uint8 by 33.
+- **A host needs no table.** A data type's size is what a tensor of 16
+  elements reads back (float16 16 bits, int64 64, int4 4, ...). A
+  20-line function that decodes JSON and calls `builder[name](...)`
+  ran conv2d with a bias operand inside its options, clamp to Infinity,
+  split (two results), concat of a list, a number constant and mul, with
+  the right numbers, and refused `constructor`.
+- Refused at the builder's call, by a TypeError that starts with the
+  operation's `label`: a dimension that is 0 or null, rank 9, a data
+  type the operation does not list, an operand of another builder. A
+  builder builds once. An option the dictionary does not have is
+  ignored, so a misspelt one is silent.
+- `constant()` copies at the call, 0.8-1.1 ms a MiB on the calling
+  thread; `build()` then takes 1.1-1.9 ms a MiB of constants (128 MiB:
+  142-222 ms; 1 GiB as 64 constants: 0.7-0.9 s after 0.9 s of
+  `constant()` calls). 4000 `add` calls take 4-5 ms and their build
+  40-74 ms.
+- In an Incognito window (`--flags --incognito`; Playwright's isolated
+  contexts too) one constant over 128 MiB (134217728 bytes) fails
+  `build()`: "NotSupportedError: Buffer size is over inline limit" (no
+  weights file there: WebNN, Backends differ). In a normal window
+  512 MiB builds.
+- A round trip (`writeTensor()` of 4 floats, `dispatch()`,
+  `readTensor()`): 110-120 us. With a 1 MiB tensor in and out (through
+  relu) 1.9-2.4 ms, with 16 MiB 28-34 ms.
+- Dispatches run in the order called (16 chained through two tensors,
+  one read). One graph's output tensor is another's input with no read
+  between. One tensor cannot be input and output of a dispatch.
+- 16 convolutions (3x3, 64 channels, 112x112: 7.4 G multiply-adds)
+  take 104-118 ms a run: 63-71 G multiply-adds a second.
+- `writeTensor()`, `readTensor()` into a buffer and `constant()` take
+  views on shared memory (a shared `WebAssembly.Memory`), as the SMP
+  kernel's is.
+- `destroy()` resolves `lost` ("destroy() called on MLContext."), and
+  every later call throws InvalidStateError. A destroyed graph's
+  dispatch throws.
+
+Not measured: the guest's CPU on the same work (Open questions, The
+gain), any GPU or NPU backend, macOS, Windows, a phone.
+
+## Guest interfaces (read 2026-11-30)
+
+What stock builds let an out-of-tree accelerator plug into, on aarch64
+Linux. Read: onnxruntime.ai's plugin execution provider pages and the
+headers of the 1.32.0 packages, LiteRT at v2.4.1, PyPI's file lists,
+sources.debian.org, pkgs.alpinelinux.org.
+
+| Interface | Stock builds that load it | How a program asks for it | Plan |
+| --- | --- | --- | --- |
+| LiteRT external delegate (`tflite_plugin_create_delegate()`, `tflite_plugin_destroy_delegate()`) | pip's `ai-edge-litert` 2.4.1 (manylinux_2_27_aarch64, Python 3.10-3.14), `benchmark_model` | `load_delegate("lib.so")` into `Interpreter(..., experimental_delegates=[d])`; `--external_delegate_path` | package 6 |
+| LiteRT backend (`LiteRtDispatchQueryInterface`, `LiteRtCompilerPluginQueryInterface`; ABI 1.0.0 since v2.4.0 of 2026-11-20) | the same wheel's `CompiledModel` | `hardware_accel=HardwareAccelerator.NPU`; found in a directory the environment names | later |
+| ONNX Runtime plugin execution provider (`CreateEpFactories`, `ReleaseEpFactory`; since 1.23 of 2025-09-25) | pip's `onnxruntime` 1.32.0 (manylinux_2_28_aarch64, Python 3.11-3.14), forky's 1.23.2; not trixie's 1.21.0 | `register_execution_provider_library(name, path)`, then `get_ep_devices()` and `add_provider_for_devices()`, or `set_provider_selection_policy(PREFER_NPU)` | package 7 |
+| ggml backend (`GGML_BACKEND_PATH`) | llama.cpp and whisper.cpp built with `GGML_BACKEND_DL` (sid's are; trixie has neither) | an environment variable, the only one of these that needs no code | no: the interface is ggml's private one, and kwvk runs llama.cpp |
+| wasi-nn | Wasmtime, WasmEdge, WAMR | `load()` of model bytes (ONNX, TFLite, GGML, ...) | no: it takes model files, not graphs |
+
+- Neither pip package has a musllinux wheel, and `tflite-runtime` ended
+  at 2.14.0 in 2023 (Python 3.11 at most): Debian first. Alpine's own
+  `py3-onnxruntime` (1.24.4 in 3.24) is new enough for the provider
+  interface; `onnxruntime-node` (1.31.1) runs on Linux, and whether its
+  binding registers a library was not checked.
+- Nothing registers a library by itself: "Users are expected to call
+  OrtApi::RegisterExecutionProviderLibrary()" (ONNX Runtime's packaging
+  guide, which also names such packages `onnxruntime-ep-NAME` with a
+  `get_library_path()`), and LiteRT's delegate is a path the program
+  passes. A program that takes no such option cannot use any vendor's
+  accelerator, kwnn's included.
+- An execution provider is told only the hardware ONNX Runtime found
+  itself (`GetSupportedDevices`), and on Linux that is the CPU and the
+  GPUs of `/sys/class/drm/card*` with PCI ids: "get NPU devices: TODO
+  figure out how to discover these" (`core/platform/linux/
+  device_discovery.cc` in 1.27.1; 1.32's was not read). So a provider
+  for an NPU makes its own device (`CreateHardwareDevice`, which needs
+  a registration name ending in `.virtual`), and kwnn's does that, of
+  type NPU, only while the node is there: `PREFER_NPU` then picks it.
+- ONNX Runtime's own WebGPU provider is such a package
+  (`onnxruntime-ep-webgpu` 0.6.0, with an aarch64 wheel: Dawn on
+  Vulkan), so it may already run in the guest on kwvk: untried, and the
+  bar for package 7 (Work packages, 0).
+- `pywebnn` (0.5.12, the rustnn project's) is WebNN in Python on a local
+  ONNX Runtime; it has no aarch64 wheel. The binding below takes the
+  W3C names instead of its snake_case ones, so that the specification is
+  its manual.
+
+## Parts (planned)
+
+- **Kernel** (`drivers/accel/kwnn.c`, one patch, `wasm: kwnn, a compute
+  accelerator served by the JavaScript host`; uAPI
+  `include/uapi/drm/kwnn_accel.h`): a DRM driver with
+  `DRIVER_COMPUTE_ACCEL` on the platform device `kwnn`, so
+  `/dev/accel/accel0` (261:0) and `/sys/class/accel/accel0`; its name in
+  `DRM_IOCTL_VERSION` is `kwnn`, which is what user space matches, as
+  Teflon matches `rocket`. It knows nothing of WebNN, as kwbt knows
+  nothing of what is behind its packets (kernel/devices.md).
+  - Imports (`wasm_driver_nn_*`), none of which suspends: `init` (<= 0:
+    no device, nothing registered or allocated); `status` (attached or
+    not, and events the read clears: jobs done, attached or detached);
+    `info(buf, max)` (the host's description for `DEV_QUERY`); `open(ctx)`
+    and `close(ctx)`; `submit(ctx, job, cmd, len, segs, n)` (the command
+    stream and the page segments of the buffers it names; the host
+    copies what it reads during the call, which is when WebNN copies a
+    constant or a written tensor anyway); `reap(buf, max)` (finished
+    jobs); `collect(ctx, job, reply, max, segs, n)` (a job's reply and
+    the tensors it read, copied into the caller's pages during the
+    call). One IRQ, `WASM_IRQ_NN` (15).
+  - Hot attach and detach, as kwbt's controller: `init` > 0 says only
+    that the host has the imports and was asked for the device; a work
+    item registers the DRM device when the host says a context can be
+    made and unplugs it (`drm_dev_unplug()`) when it says none can. The
+    boot never waits for WebNN. When the host says none can be made the
+    driver logs its reason once (`kwnn: no accelerator: ...`), so
+    `dmesg` answers "why is there no device".
+  - ioctls in the in-tree drivers' shape: `DRM_IOCTL_KWNN_DEV_QUERY`
+    (type, size, pointer, as ethosu's: the versions, the largest job),
+    `DRM_IOCTL_KWNN_SUBMIT` (a command stream and the buffers it names
+    by index, each a user pointer and a size, read or written; a job
+    id back) and `DRM_IOCTL_KWNN_WAIT` (a job, a timeout, room for its
+    reply). User memory as ivpu's `BO_CREATE_FROM_USERPTR` and amdxdna
+    take it, but pinned only for the length of an import call: a
+    model's weights go from the page cache to the browser with no copy
+    in the guest and nothing left pinned. GEM buffers and PRIME, for
+    tensors that are another device's dma-bufs (a camera frame of
+    kwcam, a virtio-gpu resource), come later (Work packages, 9).
+  - A context is the open file (as ivpu's and rocket's): the host's
+    `MLContext` and everything made on it die with the file, so a
+    killed program leaks nothing in the browser.
+  - SMP: process-context calls through `kw_host_call()`, the IRQ and
+    the work items on CPU 0 (kernel/smp.md, Devices). No kthread, so
+    parking needs nothing. A park restore notifier fails every job in
+    flight and marks every open file's context lost, then the work item
+    re-reads the attach state (kernel/parking.md): a restore on a host
+    without WebNN removes the device.
+  - `kw_defconfig`: `DRM_ACCEL`, `DRM_ACCEL_KWNN` (DRM is on already
+    for virtio-gpu; the accel core is one file).
+- **Host** (`js/core/nn.ts`, MIT, universal, no chunk of its own: no
+  wasm, no tables). `NnDevice` (`Kernel.nn`) is the kernel's end: the
+  imports, IRQ 15, the jobs between submit and collect. `NnHost`
+  (`vm.nn`) is WebNN's end, on the kernel's thread always: the page's
+  thread inline, the kernel's worker in worker mode, where
+  `navigator.ml` is too and the guest's memory lies (no hop per job),
+  CPU 0's thread on SMP.
+  - The probe, started with the boot and not awaited by it:
+    `ml.createContext()`, `opSupportLimits()`, `destroy()`. It passes:
+    attach. It fails or there is no `ml`: the device never appears, and
+    why (`no navigator.ml`, the exception's name and message) is in
+    `vm.nn.status` and one `[host] nn:` line.
+  - A file's `MLContext` is made by its first job, with the options the
+    guest sent, passed through unread: which member asks for a GPU is
+    the browser's affair (`deviceType` in Chromium 159, `powerPreference`
+    and `accelerated` in the draft, `computePolicy` in PR 923), and a
+    browser ignores the members it does not have. A program that sends
+    none gets `nn.contextOptions`. The reply carries `opSupportLimits()`
+    as it is, each data type's measured size, the builder's operation
+    names, and `accelerated` where the context has it.
+  - An operation is `builder[name](...args)` for a name that is an own
+    method of the context's builder and none of `constructor`, `build`,
+    `input`, `constant`; arguments are decoded from JSON, operands by
+    id. No operation is named in the SDK.
+  - `context.lost`: that file's jobs fail as lost and the guest's
+    library reports it; other files go on. The host probes again, and
+    detaches the device if that fails.
+  - Bytes go to WebNN as `Uint8Array` views on the guest's memory (the
+    form the draft names for a part of a `WebAssembly.Memory`), shared
+    or not.
+  - Not in snapshots: a restore is a new host (the notifier above).
+- **Command stream** (`nn/PROTOCOL.md`, with package 1): a job is JSON
+  messages run in order plus the buffers they name; the reply is JSON
+  plus the tensors read. The messages are WebNN's calls: `context`,
+  `builder`, `input`, `constant`, an operation by its name, `build`,
+  `tensor`, `write`, `dispatch`, `read`, `describe`, `destroy`; an
+  operand is `{"$": id}`, a number JSON cannot carry `{"n": "inf"}` or
+  `{"n": "9007199254740993"}`. A failed message makes its id a
+  tombstone, and the first reply that needs it carries the browser's
+  message, which starts with the operation's `label` (the library sets
+  it to the framework's node name). An inference is `write`s, a
+  `dispatch` and `read`s in one job: one wait. The same bytes over a
+  socket (`KWNN_LINK=tcp:HOST:PORT`) are the native test path.
+- **Library** (`nn/lib/`, C, GPL-2.0-or-later: `libkwnn.so.1`, `kwnn.h`,
+  `kwnn.pc`): contexts, builders, operands, graphs and tensors as
+  handles; `kwnn_op(builder, "conv2d", args, options)` for any
+  operation; `kwnn_limits()` (the reply's JSON and lookups in it, so a
+  plug-in asks "does `conv2d` take int8 of rank 4 here" without a round
+  trip). It opens `/dev/accel/accel0`, `accel1`, ... and takes the first
+  whose driver is `kwnn`; with none, `kwnn_open()` fails with ENODEV and
+  nothing else is touched. `KWNN_OPTIONS` (JSON) gives the context
+  options of a program that passes none, so a user steers an unmodified
+  one; `KWNN_DEBUG` logs; errors go to stderr once each (`kwnn: ...`),
+  as kwvk's.
+- **Tools** (`kwbox nn`, in the layer's static program): `info` (the
+  device, what the browser said of itself, the limits in short or as
+  JSON: what `vainfo` and `vulkaninfo --summary` are for their devices)
+  and `run GRAPH.json` (a graph written as the stream's messages, fed
+  and read from files: any graph without a compiler).
+- **Python** (`nn/python/kwnn.py`, no C: `fcntl.ioctl()` on the node):
+  the interfaces by their W3C names (`ML().createContext()`,
+  `MLGraphBuilder`, `ctx.createTensor()`, ...), operations through
+  `__getattr__`, buffers from anything with the buffer protocol (numpy
+  arrays, `bytes`, `mmap`); what is a promise in JavaScript blocks.
+  Works on any distro and in any virtualenv.
+- **LiteRT delegate** (`nn/litert/`, C, `libkwnn_litert.so`): what
+  Teflon is for its NPUs. `Prepare` walks the execution plan and claims
+  the nodes whose builtin operator has a mapping that this context's
+  limits take (float models with static shapes first), through
+  `ReplaceNodeSubsetsWithDelegateKernels()`; each kernel builds one
+  graph and runs one job per `invoke`. Built against LiteRT's C headers,
+  pinned and fetched as the Vulkan headers are (vk/pins.sh).
+- **ONNX Runtime provider** (`nn/ort/`, C, `libkwnn_ort.so`):
+  `CreateEpFactories` gives one factory, `kwnn`, which offers a device
+  (an NPU of its own making: Guest interfaces) only while the node is
+  there. `GetCapability` claims nodes by the limits, `Compile` builds a
+  graph per fused node (initializers read in place, external ones
+  through their file), `Compute` is one job. The operator mappings are
+  a translation of ONNX Runtime's own WebNN provider
+  (`onnxruntime/core/providers/webnn/`, MIT), which makes the same
+  builder calls from C++.
+- **In the guest**: all in the kw layer under `/usr/lib/kw/` (the
+  libraries, `include/kwnn.h`, `pkgconfig/kwnn.pc`, `python/kwnn.py`),
+  with `/etc/profile.d/kw-nn.sh` adding the last two to
+  `PKG_CONFIG_PATH` and `PYTHONPATH`. `/usr/lib/kw/rc` and kwhotplug
+  give `/dev/accel/accel*` mode 0666, udev's default for the class
+  (kernel/guest.md). The libraries are glibc builds (Debian), `kwbox nn`
+  and the Python binding work on every distro. `KW_NN=0` builds the
+  base without them.
+- **SDK** (`createKernel({ nn })`, `vm.nn`): `true`, or `{ ml,
+  contextOptions, maxBytes, log }`. `ml` is anything of `navigator.ml`'s
+  shape, such as `FakeMl` (`js/core/nn-fake.ts`: a small reference
+  implementation of a few operations in JavaScript, for tests and the
+  CLI's `--nn`, as `usb-fake.ts` is for kwusb). Without the option, or
+  without `ml` and `navigator.ml`, `wasm_driver_nn_init` answers
+  -ENODEV. `vm.nn.status`
+  (absent and why, probing, attached, lost), `stats` (contexts, jobs,
+  graphs and their build time, bytes of constants and tensors, refused
+  operations by name, losses), `contexts` (per open file: what its
+  graphs ran on by `MLGraph.devices`, bytes held). `maxBytes` bounds
+  what one file may hold in the browser.
+- **Page**: on by default, saved only as `nn=0` (`?nn=`), a box under
+  Guest Vulkan. Where the probe fails the box says why
+  (`chrome://flags/#web-machine-learning-neural-network` for a Chromium
+  without `navigator.ml`) and the launcher's tile runs on the CPU. A
+  System row as Guest Vulkan's: absent and why, or attached, the
+  contexts, jobs a second and where they ran. An origin trial token for
+  the page's origin when Chromium opens one (web.md, Running and
+  deploying).
+
+## The whole API
+
+Every member of the draft, and how the guest reaches it. "By name" means
+the library, the binding and the host have no code per member.
+
+| WebNN | In the guest |
+| --- | --- |
+| `navigator.ml` exists | `/dev/accel/accel*` of driver `kwnn` exists |
+| `createContext(options)` | opening the node; `options` passed through as JSON |
+| `opSupportLimits()` | `kwnn_limits()`, `ctx.opSupportLimits()`, `kwbox nn info --json` |
+| `MLGraphBuilder`: `input()`, `constant()` (buffer, number, tensor) | the same three |
+| the 95 operations, and any a browser adds | by name |
+| `build()`, `MLOperand.dataType` and `.shape` | the same; shapes come back with the reply that needs them |
+| `createTensor()`, `writeTensor()`, `dispatch()`, `readTensor()` | the same; sent together they are one job |
+| `createConstantTensor()` | the same where the browser has it (Chromium 158 refuses) |
+| `MLGraph.destroy()`, `MLTensor.destroy()`, `MLContext.destroy()` | the same, and closing the file |
+| `MLContext.lost` | the next call fails with `KWNN_LOST`; a new context is a new open |
+| `MLGraph.devices`, `MLContext.accelerated` | passed through where the browser has them |
+| `createExportableTensor()`, `exportToGPU()`, `createContext(GPUDevice)` | not at first: the `GPUDevice` is kwvk's, on another thread in worker mode (Open questions) |
+
+## The demo: blur
+
+A Gaussian blur is a convolution, so it needs no model file: the picture
+and a small kernel are all the data, and the graph is seven calls.
+
+```
+image uint8 [1, H, W, 4] -> cast float32 -> pad (reflection, radius r)
+    -> conv2d 1 x k, groups 4 -> conv2d k x 1, groups 4
+    -> clamp 0..255 -> roundEven -> cast uint8
+```
+
+The two convolutions are depthwise (each channel by itself) with the 1-D
+Gaussian as their constant filter; bytes go in and come out, so 4 bytes a
+pixel cross, not 16. In the Python binding (C is the same calls through
+`kwnn_op()`):
+
+```python
+import kwnn                                # kwnn.NoDevice without the node
+ctx = kwnn.ML().createContext()
+b = kwnn.MLGraphBuilder(ctx)
+u8 = {"dataType": "uint8", "shape": [1, h, w, 4]}
+f32 = lambda *shape: {"dataType": "float32", "shape": list(shape)}
+x = b.input("image", u8)
+row = b.constant(f32(4, 1, k, 1), taps4)   # the Gaussian, once a channel
+col = b.constant(f32(4, k, 1, 1), taps4)
+dw = {"inputLayout": "nhwc", "filterLayout": "ohwi", "groups": 4}
+y = b.pad(b.cast(x, "float32"), [0, r, r, 0], [0, r, r, 0],
+          {"mode": "reflection"})
+y = b.conv2d(b.conv2d(y, row, dw), col, dw)
+y = b.cast(b.roundEven(b.clamp(y, {"minValue": 0, "maxValue": 255})), "uint8")
+graph = b.build({"blurred": y})
+tin = ctx.createTensor({**u8, "writable": True})
+tout = ctx.createTensor({**u8, "readable": True})
+ctx.writeTensor(tin, pixels)               # these three leave as one job
+ctx.dispatch(graph, {"image": tin}, {"blurred": tout})
+blurred = ctx.readTensor(tout)
+```
+
+What gets shown, all programs in the guest:
+
+- `kwbox nn info`: is there a device, what is behind it, what it takes.
+- `nn-blur [-s SIGMA] [--cpu] IN OUT` (`nn/demo/blur.c`, built by `cc
+  blur.c $(pkg-config --cflags --libs kwnn) -lm`; PNM in and out): the
+  graph above through `kwnn.h`, and with `--cpu` the same blur in C on
+  the guest's CPU, each with its time. Without a device it says so and
+  takes the CPU path.
+- **Blur** (`nn/demo/blur.py`, GTK 4 through PyGObject, a window on the
+  page's Wayland desktop and a tile in the launcher's Media folder):
+  a picture or the camera (`/dev/video0`, kwcam), a strength slider, a
+  switch between the accelerator and the CPU, and a line saying where
+  the last frame ran and how long it took. The page ships it as text, as
+  every launcher app (web.md, Launcher); it needs `python3-gi`,
+  `gir1.2-gtk-4.0` and `python3-numpy`.
+- Later, background blur: a segmentation model through LiteRT and the
+  delegate picks the person, the graph above blurs the rest. That is
+  the frameworks' path (packages 6 and 7).
+
+The graph on the host's side alone (`node test/nn/blur.mjs`: the same
+machine and Chromium as Measured, the CPU backend, RGBA,
+`assets/logo-wordmark.svg` drawn on white):
+
+| Picture | Kernel | Build | A run | The same blur in JavaScript |
+| --- | --- | --- | --- | --- |
+| 1280x720 | sigma 2, 13 taps | 101 ms | 73 ms | 571 ms |
+| 1280x720 | sigma 6, 37 taps | 387 ms | 264 ms | 1371 ms |
+| 640x480 | sigma 6, 37 taps | 137 ms | 89 ms | 472 ms |
+| 1920x1080 | sigma 6, 37 taps | 970 ms | 587 ms | 3081 ms |
+
+Every run equals the JavaScript blur to within the rounding (the
+largest difference 0.5 of 255). The script asks the context what it
+takes before it builds: where `cast` has no uint8 the picture crosses as
+float32, and where `pad` cannot reflect it pads with the edge or zeros,
+which is rule 3 at the size of a demo. A run is mostly the two
+convolutions, at 1.5 G multiply-adds a second against 63-71 for the 3x3
+stack above: this CPU backend is slow on long depthwise kernels, and
+says little about a GPU.
+
+## Work packages
+
+Each ends with its check. 0 decides whether the rest is worth building.
+
+0. **Measure the gain.** In the Debian guest and on the host, LiteRT's
+   `benchmark_model` on MobileNetV2 (float) with XNNPACK, one CPU and
+   four: the factor a CPU-only host buys. `probe.mjs` and `blur.mjs` in
+   Chrome with the flag on a Mac, on Windows 11 and on Linux with a GPU
+   (Chrome 160), their `--limits` output kept as test data.
+   `onnxruntime-ep-webgpu` on kwvk (Guest interfaces). Stop if no host
+   shows a factor worth a kernel driver.
+1. **Host and command stream.** `nn/PROTOCOL.md`, `js/core/nn.ts`,
+   `nn-fake.ts`. Check: `pnpm test:nn-host` (no kernel, no browser: the
+   imports on a memory of their own against `FakeMl`; attach and
+   detach, a rejected probe, loss, tombstones, hostile streams,
+   `maxBytes`), and `node test/nn/host/check.mjs` (headless Chromium:
+   every operation its `opSupportLimits()` lists, driven through the
+   stream from the web-platform-tests' WebNN conformance data, within
+   their tolerances).
+2. **Kernel.** The patch and the config. Check: kwtest's `config:`
+   line; `pnpm test:nn` (`test/nn/nntest.c` against the CLI's `--nn`,
+   UP and 2 CPUs in worker mode: the node and its sysfs entry, a job, a
+   wait interrupted by a signal, a killed program's context gone, a
+   detach under an open file, no node without the option, with a host
+   that lacks the imports and with a probe that fails, a restored
+   snapshot's lost contexts and re-attached device).
+3. **Library and tools.** `nn/lib`, `kwbox nn`, `nn/build.sh` (aarch64
+   glibc, and native for the relay). Check: `node test/nn/relay.mjs --
+   CMD` (the host in headless Chromium, CMD on this machine with
+   `KWNN_LINK`), `test/nn/guest/nn-*.c` (a small network with known
+   numbers, int64 and float16, refusals, two threads, a lost context).
+4. **In the image.** The layer's files, modes, `KW_NN=0`. Check: `node
+   test/nn/unkernel-check.mjs` (Debian and Alpine in headless Chromium
+   with the flag, and without it: no node, `kwbox nn info` exits 1,
+   the kernel log has the reason; `--worker`, `--cpus 2`, `--snapshot`,
+   `--lose`).
+5. **Python and the demo.** `kwnn.py`, `nn/demo/`. Check: the unkernel
+   check runs `nn-blur` and the binding against `--cpu` (equal within
+   1), and reports both times; `node test/nn/page-check.mjs` opens the
+   tile and reads its status line.
+6. **LiteRT delegate.** Check: MobileNetV2 and a segmentation model
+   (float) through `ai-edge-litert` natively by the relay and in the
+   guest, top-5 and the mask against the CPU's, every node delegated;
+   a model with an operator the limits lack splits and stays right; a
+   model with a dynamic shape is left alone.
+7. **ONNX Runtime provider.** Check: the same through `onnxruntime`,
+   with `get_ep_devices()` listing kwnn only while the node is there
+   and `session.disable_cpu_ep_fallback=1` proving full coverage on
+   the models that have it.
+8. **Page.** The option, the row, the tile. Check: `pnpm
+   typecheck:web`, `node test/nn/page-check.mjs` with and without the
+   flag.
+9. **Later**, each on a measurement: quantized LiteRT models (WebNN's
+   `quantizeLinear` and `dequantizeLinear` around each operation, which
+   Chromium's LiteRT backend fuses back into integer kernels:
+   `services/webnn/tflite/README.md`); LiteRT's backend ABI; GEM
+   buffers and PRIME (a camera frame to a tensor with no copy); tensors
+   that stay in the browser between runs (ONNX Runtime's allocator and
+   data transfer hooks: a language model's cache); a musl build;
+   `navigator.ml` for the guest's Node.
+
+## Rejected designs
+
+- **A vsock stream, as kwvk and kwva.** No kernel work, and it would
+  run. But nothing in the guest would say whether an accelerator
+  exists short of dialling a port; every tensor and weight would be
+  copied into packets (kwvk's llama.cpp load sends 995 MB that way,
+  vk.md); a killed program's graphs would live until its socket's
+  reset; and it is not where Linux software looks for an NPU.
+- **A virtio-gpu capset carrying the stream**, as virgl's and Venus's
+  commands ride it: it would tie inference to the GPU device and its
+  renderer's thread, and an NPU is not a render node (the accel class
+  exists to keep the two apart).
+- **A Mesa driver under Teflon.** Gallium drivers are compiled into
+  Mesa, so Debian's `libteflon.so` cannot load one, and Teflon takes
+  quantized TFLite convolutions where WebNN takes 95 operations.
+- **Compiling models in the guest for the device**, as real NPUs need:
+  WebNN is already the portable form, and the browser compiles.
+- **ONNX Runtime Web or LiteRT.js in the page**, the guest sending whole
+  model files. Fallback operators would run at the host's speed, and
+  it would work without WebNN. But it is a second runtime in the page,
+  it serves one model format each, the guest's framework is bypassed,
+  and nothing of rule 4 is left. Worth revisiting only if package 6 or
+  7 shows models split into many pieces with the guest's CPU between
+  them.
+- **A WebGPU or wasm implementation of WebNN's operations for browsers
+  without it**: a second project the size of the first. `nn.ml` is the
+  seam if someone has one.
+- **wasi-nn for the WASI programs** (status.md): `load()` takes model
+  bytes, so it needs a model loader on the host: the fifth item again.
+- **webnn-native's `webnn.h` as the library's API**, so that OpenCV's
+  WebNN backend runs: dormant since 2023, on a draft from before
+  MLTensor, and a compile-time option Debian does not enable.
+
+## Open questions
+
+- **The gain** (package 0). The guest's CPU on a real model has not
+  been measured against the host's: this session could not fetch the
+  benchmark tools. Pure computation in the guest is well behind native
+  (README.md, Benchmarks), and on a Linux host WebNN is XNNPACK at
+  native speed on every core, so a gain is expected even without a GPU;
+  its size is the reason to build or not.
+- **Real GPUs and NPUs**: nothing here ran on one. Core ML compiles
+  cold in 16-85 s for some models (a comment on issue 807), which a
+  blocking `build` in a framework's session set-up would feel; build
+  times, per-dispatch latency and float16 behaviour there are unknown.
+- **`constant()` on the page's thread**: 0.8-1.1 ms a MiB, so 1 GiB of
+  weights holds the thread for a second in pieces. Inline mode shares
+  that thread with the kernel anyway; in worker mode it is the
+  kernel's worker, not the page.
+- **What to ask for when a program asks for nothing**: Chromium's
+  default context is the CPU, and a GPU or NPU has to be asked for.
+  `nn.contextOptions` could name every spelling at once
+  (`deviceType`, `powerPreference`), or the probe could build a
+  one-operation graph under each candidate and keep the first whose
+  `MLGraph.devices` is not the CPU alone. Decide on real hardware
+  (package 0); the CPU backend can be the faster one for small graphs.
+- **Private windows**: no weights file there, so one constant is at
+  most 128 MiB and a model 1.5 GiB. Refuse the node (the framework then
+  keeps it), or split the constant and `concat`. Measure which models
+  have such constants first (embedding tables do).
+- **A failed build after a plug-in claimed the nodes.** The limits
+  cover data types and ranks, not everything a backend refuses. What
+  each framework does then was not read: LiteRT is said to restore the
+  graph when a delegate fails (`kTfLiteDelegateError`), and ONNX
+  Runtime's pages do not say whether a failed `Compile` fails the
+  session. If it does, the provider either builds each graph in
+  `GetCapability` (weights sent twice) or relies on the per-operator
+  checks of the WebNN provider it translates.
+- **Dynamic shapes**: WebNN has none. LiteRT re-prepares a delegate's
+  kernel when an input is resized (a new graph per shape); ONNX models
+  need `add_free_dimension_override_by_name()`, as with ONNX Runtime
+  Web's WebNN provider. Whether to build per shape at run time is open.
+- **Registration**: two lines of Python per framework, as for any
+  vendor (Guest interfaces). An `onnxruntime-ep-kwnn` wheel in the
+  layer, as the packaging guide describes, would make it
+  `import onnxruntime_ep_kwnn`; a `sitecustomize` that registers by
+  itself was considered and is not planned (it changes every Python
+  program).
+- **WebGPU interop**: `createExportableTensor()` and `exportToGPU()`
+  would let a guest Vulkan buffer be a tensor, but kwvk's device is on
+  the owner's thread and this host on the kernel's, and a `GPUDevice`
+  does not cross threads; Chromium's LiteRT backend has no export
+  either, and Chromium dropped `createContext(GPUDevice)`. Inline mode
+  on macOS and Windows only, or never.
+- **Licences**: LiteRT's headers are Apache-2.0, which combines with
+  GPL 3 and not with GPL 2. The delegate would be GPL-2.0-or-later like
+  the other guest libraries, so it could only be distributed under
+  GPL 3: the maintainer's call. The Vulkan headers the ICD is built
+  against are Apache-2.0 OR MIT, so the question has not come up here.
+- **`maxBytes`**: what one open file may hold in the browser's GPU
+  process, whose loss ends every context. No default chosen.
+
+## References
+
+Read on 2026-11-30; licences are for what would be copied or translated.
+
+| What | Licence | Use |
+| --- | --- | --- |
+| W3C WebNN (`www.w3.org/TR/webnn/`, `github.com/webmachinelearning/webnn`: issues 716, 904, 940, PRs 809, 895, 923, 956, the dynamic-shape and cache explainers) | W3C Software and Document | the contract's semantics; nothing copied |
+| web-platform-tests `webnn/conformance_tests` | BSD-3-Clause | test data for package 1, fetched, not vendored |
+| Linux `drivers/accel`, `include/uapi/drm/{ivpu,amdxdna,qaic}_accel.h` | GPL-2.0 WITH Linux-syscall-note | the uAPI's shape |
+| Linux `include/uapi/drm/{rocket,ethosu}_accel.h` | MIT | the same; `DEV_QUERY`'s form |
+| Mesa `src/gallium/frontends/teflon` | MIT | a delegate's structure, the node probe |
+| ONNX Runtime `core/providers/webnn`, `test/autoep/library` (the example plugin providers), `onnxruntime_ep_c_api.h` | MIT | the ONNX to WebNN mappings; a provider's skeleton |
+| LiteRT `tflite/delegates/external`, `tflite/core/c/common.h` | Apache-2.0 | headers the delegate is built against (Open questions, Licences) |
+| Chromium `services/webnn` (`tflite/graph_builder_tflite.cc`, `tflite/README.md`, `public/mojom/features.mojom`) | BSD-3-Clause | which LiteRT operator each WebNN operation becomes; the flags |
+| systemd `rules.d/50-udev-default.rules.in` | LGPL-2.1-or-later | the node's mode; nothing copied |

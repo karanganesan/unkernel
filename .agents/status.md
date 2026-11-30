@@ -371,6 +371,13 @@ Open:
     Known costs: parking makes epoll_wait and socket-timeout waits return
     EINTR once per snapshot; every new kernel thread needs a park point
     (kernel/parking.md).
+11. **Guest neural networks on WebNN** (nn.md): not built. A compute
+    accelerator device (`/dev/accel/accel0`, driver `kwnn`) that exists
+    only while the browser can make a WebNN context, a user-space driver
+    with all of WebNN, and its LiteRT and ONNX Runtime plug-ins. WebNN is
+    behind a flag in every stable Chromium and in no other browser
+    (2026-11-30). First: nn.md's package 0, the gain on a CPU-only host
+    and on a real GPU or NPU, which decides the rest.
 
 ## Host file systems: follow-ups
 
