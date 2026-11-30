@@ -779,7 +779,7 @@ them; nn.md has the design, the command stream and the user-space side.
   page with the unpin, 2026-11-30), or a range of a buffer object. The
   reply lies in a kernel buffer of the size the caller asked for, copied
   out by the wait (`DRM_IOCTL_KWNN_WAIT`, or the submit with
-  `DRM_KWNN_SUBMIT_WAIT`). A job that does nothing costs 10 us from the
+  `DRM_KWNN_SUBMIT_WAIT`). A job that does nothing costs 5.5 us from the
   guest's ioctl to its return (2026-11-30, Node).
 - Buffer objects (`DRM_IOCTL_KWNN_BO_CREATE`, `_BO_MMAP_OFFSET`, GEM:
   `DRIVER_GEM`, `drm_gem_private_object_init()`, closed with
@@ -810,6 +810,17 @@ them; nn.md has the design, the command stream and the user-space side.
   timeout is absolute) takes the job later. A job with
   `DRM_KWNN_SUBMIT_EVENT` sends a `struct drm_kwnn_event_done` (`read()`,
   `poll()`), for programs with an event loop.
+- SMP: a job from another CPU goes to CPU 0 by its interrupt (smp.md,
+  Devices), and a task that waits there looks for the job before it
+  sleeps, for up to `look_us` microseconds (a module parameter,
+  `/sys/module/kwnn/parameters/look_us`, 300; 0: never) and only while
+  the file's last job was done within that time, so an inference ends
+  the looking and a graph builder's calls keep it. To sleep and be woken
+  on another CPU costs more than such a job takes: from CPU 1 of 2 a
+  job that does nothing took 46 to 68 us without the look and 9 to 13
+  with it, a round trip on the stand-in 92 to 113 and 63 to 65 (27 on
+  CPU 0), and one on Chromium's WebNN 190 to 290 and 175 to 195 (155 to
+  170 on CPU 0; 2026-11-30). The UP kernel has none of it.
 - A device that is detached, or a restored snapshot's, takes no new
   file (`open` answers -ENODEV) from the moment it is no longer the
   host's, before the work item has unplugged it.

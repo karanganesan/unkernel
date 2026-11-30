@@ -366,9 +366,15 @@ from run to run, so differences of a few percent mean nothing.
   kernel; 4.2 before it kept its views of the memory and the parsed
   messages of a command that comes again, as a program's compute does
   frame after frame);
-  pinning costs 34 ns a page (105 on the SMP kernel), and a job sent
-  from another CPU than 0 costs 45 us more: two wake-ups across threads,
-  to CPU 0 and back (`nntest cost`).
+  pinning costs 34 ns a page (105 on the SMP kernel; `nntest cost`).
+- **From another CPU than 0** a job goes to CPU 0 by its interrupt, and
+  to sleep and be woken there cost more than a short job: 46 to 68 us
+  for one that does nothing, from CPU 1 of 2. The waiter now looks for
+  its job before it sleeps while its file's jobs are short (the
+  driver's `look_us`, kernel/devices.md): 9 to 13 us, a round trip on
+  the stand-in 63 to 65 us (92 to 113 without, 27 on CPU 0), and on
+  Chromium's WebNN 175 to 195 us (190 to 290 without, 155 to 170 on CPU
+  0; `kwbox nn bench -c 1 round`).
 - **The library on the guest's CPU.** Looking into the context's reply
   (23 KB of limits) took 8.6 ms at `kwnn_open()` and 0.6 ms for each
   limit asked, because skipping a JSON value walked it token by token;
@@ -499,6 +505,8 @@ sources.debian.org, pkgs.alpinelinux.org.
     registers a new one if the new host has an accelerator
     (kernel/parking.md): a restore on a host without WebNN removes the
     device, and the files that were open fail with `ENODEV` either way.
+    A waiter on another CPU than 0 looks for a short job before it
+    sleeps (`look_us`, kernel/devices.md).
   - `kw_defconfig`: `DRM_ACCEL`, `DRM_ACCEL_KWNN` (DRM is on already
     for virtio-gpu; the accel core is one file).
 - **Host** (`js/core/nn.ts`, MIT, universal, no chunk of its own: no
@@ -593,7 +601,7 @@ sources.debian.org, pkgs.alpinelinux.org.
   browser refuses; operations the context lacks are skipped), `bench` (a
   job's round trip and data in and out, each in the program's memory
   and in the device's, and a convolution against the same in C on the
-  guest's CPU), `blur` (`-c` compares with C, `-v` says what the tuning
+  guest's CPU; `-c CPU` runs it on one CPU), `blur` (`-c` compares with C, `-v` says what the tuning
   tried, `-p WAY` builds the graph one way), `devices` (the blur on each
   kind of device the browser is asked for, with what it says it gave)
   and `gui`, a window (The demo). Each exits 3 with one line where there
@@ -935,8 +943,11 @@ check; 0 decides how much the plug-ins are worth:
   now lives until the host has completed it (kernel/devices.md, kwnn).
 - **Yielding to the host's event loop a few times before a waiting task
   sleeps** (`wasm_yield()` in the wait, as storage drivers poll before
-  they sleep): the round trip stayed within its noise at 3, 8 and 20
-  turns (2026-11-30), and the task holds the CPU meanwhile.
+  they sleep): on the host's CPU the round trip stayed within its noise
+  at 3, 8 and 20 turns (2026-11-30), and the task holds the CPU
+  meanwhile. (Looking from another CPU, where the host's CPU is free to
+  work meanwhile, is another matter and is kept: Measured through the
+  guest.)
 - **Keeping a program's pages pinned between jobs** (a cache by address):
   pinning is 34 ns a page, and a mapping that changed under the cache
   would need an MMU notifier. A buffer object is the stable form.

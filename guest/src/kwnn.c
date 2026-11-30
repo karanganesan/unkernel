@@ -21,10 +21,11 @@
  *                               size, tensors, jobs not waited for, and
  *                               what the browser refuses. Operations the
  *                               context lacks are skipped
- *   kwnn bench [-n RUNS] [round] [data] [conv]
+ *   kwnn bench [-n RUNS] [-c CPU] [round] [data] [conv]
  *                               a job's round trip, tensor data in and out
  *                               (MiB/s), and a convolution against the
- *                               same one in C on the guest's CPU; all
+ *                               same one in C on the guest's CPU, on CPU
+ *                               CPU alone where one is named; all
  *                               three, or the ones named
  *   kwnn blur [-s SIGMA] [-c] [-p WAY] [-v] IN.ppm OUT.ppm
  *                               a Gaussian blur of a picture (binary PPM)
@@ -56,6 +57,7 @@
 #include <errno.h>
 #include <math.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -685,6 +687,20 @@ static int bench_main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-n") && i + 1 < argc)
 			runs = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "-c") && i + 1 < argc) {
+			// On one CPU: a job from another than CPU 0 goes there first (the host's calls are CPU 0's).
+			cpu_set_t set;
+			int cpu = atoi(argv[++i]);
+
+			CPU_ZERO(&set);
+			if (cpu < 0 || cpu >= CPU_SETSIZE)
+				return 2;
+			CPU_SET(cpu, &set);
+			if (sched_setaffinity(0, sizeof(set), &set)) {
+				fprintf(stderr, "kwnn: CPU %s: %s\n", argv[i], strerror(errno));
+				return 1;
+			}
+		}
 		else if (!strcmp(argv[i], "round"))
 			round = 1;
 		else if (!strcmp(argv[i], "data"))
@@ -886,7 +902,7 @@ int main(int argc, char **argv)
 		return kwnn_gui_main(argc - 1, argv + 1);
 #endif
 	if (r == 2)
-		fprintf(stderr, "usage: kwnn [-d default|cpu|gpu|npu | -o JSON] [info [-v | --limits] | test | bench [-n RUNS] [round] [data] [conv] | "
+		fprintf(stderr, "usage: kwnn [-d default|cpu|gpu|npu | -o JSON] [info [-v | --limits] | test | bench [-n RUNS] [-c CPU] [round] [data] [conv] | "
 				"blur [-s SIGMA] [-c] [-p WAY] [-v] IN.ppm|test:WxH OUT.ppm | devices [-s SIGMA] [WxH] | gui [--log] [--size WxH] [PICTURE.ppm]]\n");
 	return r;
 }

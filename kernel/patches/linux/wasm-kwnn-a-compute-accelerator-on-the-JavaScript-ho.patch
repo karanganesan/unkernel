@@ -66,13 +66,17 @@ accelerator.
 On SMP the host's imports answer on CPU 0 alone, and its interrupt
 arrives there. The work items run on CPU 0, open and close go through
 kw_host_call(), and a submit on another CPU queues the job and raises
-WASM_IRQ_NN on CPU 0, whose handler hands it to the host.
+WASM_IRQ_NN on CPU 0, whose handler hands it to the host. A task that
+waits there first looks for its job for up to look_us microseconds (a
+module parameter, 300; 0: never) while its file's last job was done
+within that time: to sleep and be woken on another CPU costs more than
+a job takes that the host finishes in its call, as a graph builder's.
 ---
  drivers/accel/Kconfig         |   13 +
  drivers/accel/Makefile        |    1 +
- drivers/accel/kwnn.c          | 1218 +++++++++++++++++++++++++++++++++
- include/uapi/drm/kwnn_accel.h |  195 ++++++
- 4 files changed, 1427 insertions(+)
+ drivers/accel/kwnn.c          | 1254 +++++++++++++++++++++++++++++++++
+ include/uapi/drm/kwnn_accel.h |  195 +++++
+ 4 files changed, 1463 insertions(+)
  create mode 100644 drivers/accel/kwnn.c
  create mode 100644 include/uapi/drm/kwnn_accel.h
 
@@ -112,7 +116,7 @@ diff --git a/drivers/accel/kwnn.c b/drivers/accel/kwnn.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/accel/kwnn.c
-@@ -0,0 +1,1218 @@
+@@ -0,0 +1,1254 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwnn: a compute accelerator on the JavaScript host's WebNN
@@ -292,6 +296,7 @@ new file mode 100644
 +	u32 ctx;
 +	struct list_head jobs;	/* under kwnn_lock: not yet waited for */
 +	wait_queue_head_t wq;
++	u64 took;		/* SMP: its last job, from the ioctl to done (ns): kwnn_wait() */
 +};
 +
 +struct kwnn_event {
@@ -327,6 +332,7 @@ new file mode 100644
 +	bool at_host;			/* the host took it: kw_host_work_begin() was called for it */
 +	bool done;			/* the host has nothing of it any more */
 +	bool waiting;			/* a task waits for it and will take it */
++	u64 sent;			/* SMP: ktime_get_ns() at its ioctl; once done, what it took */
 +	int status;
 +	u32 reply_len;
 +	struct page **pages;
@@ -336,6 +342,17 @@ new file mode 100644
 +	struct kwnn_hjob h;
 +	struct kwnn_span spans[];
 +};
++
++#ifdef CONFIG_SMP
++/*
++ * How long a waiter on another CPU than the host's looks for its job
++ * before it sleeps, while its file's jobs have been done within that time
++ * (kwnn_wait()); 0: it sleeps at once.
++ */
++static unsigned int kwnn_look_us = 300;
++module_param_named(look_us, kwnn_look_us, uint, 0644);
++MODULE_PARM_DESC(look_us, "microseconds a waiter away from the host's CPU looks for a short job before it sleeps");
++#endif
 +
 +static struct platform_device *kwnn_pdev;
 +
@@ -402,6 +419,8 @@ new file mode 100644
 +	list_del_init(&job->pnode);
 +	job->status = status;
 +	job->reply_len = status ? 0 : min(reply_len, job->h.reply_max);
++	if (IS_ENABLED(CONFIG_SMP))
++		job->sent = ktime_get_ns() - job->sent;
 +	job->done = true;
 +	if (job->at_host)
 +		kw_host_work_end();
@@ -688,6 +707,8 @@ new file mode 100644
 +	INIT_LIST_HEAD(&job->pnode);
 +	INIT_HLIST_NODE(&job->hnode);
 +	job->kf = file->driver_priv;
++	if (IS_ENABLED(CONFIG_SMP))
++		job->sent = ktime_get_ns();
 +	job->waiting = args->flags & DRM_KWNN_SUBMIT_WAIT;
 +
 +	/* The buffer objects' ranges, and how many pages of the caller's memory to pin. */
@@ -808,6 +829,23 @@ new file mode 100644
 +	/* What the host has finished by now needs no interrupt. */
 +	if (!READ_ONCE(job->done) && kwnn_on_host_cpu())
 +		kwnn_service(false);
++#ifdef CONFIG_SMP
++	/*
++	 * On another CPU the job has gone to CPU 0, which takes it within its
++	 * interrupt. To sleep and be woken costs this CPU more than a short
++	 * job takes (45 us against 10 for one the host finishes in its call,
++	 * as a builder's), so while the file's jobs are that short, look for
++	 * a while first: a long one (an inference) ends the looking with the
++	 * next job.
++	 */
++	if (!READ_ONCE(job->done) && timeout && !kwnn_on_host_cpu() &&
++	    READ_ONCE(kf->took) < (u64)READ_ONCE(kwnn_look_us) * NSEC_PER_USEC) {
++		u64 until = ktime_get_ns() + (u64)READ_ONCE(kwnn_look_us) * NSEC_PER_USEC;
++
++		while (!READ_ONCE(job->done) && ktime_get_ns() < until)
++			cpu_relax();
++	}
++#endif
 +	if (READ_ONCE(job->done))
 +		return 0;
 +	if (!timeout)
@@ -829,6 +867,8 @@ new file mode 100644
 +	spin_unlock_irqrestore(&kwnn_lock, flags);
 +	*status = job->status;
 +	*reply_len = job->reply_len;
++	if (job->kf)
++		WRITE_ONCE(job->kf->took, job->sent);
 +	if (job->reply_len && copy_to_user(u64_to_user_ptr(reply), job->reply, min(room, job->reply_len)))
 +		ret = -EFAULT;
 +	kwnn_job_free(job);

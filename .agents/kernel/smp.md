@@ -358,7 +358,9 @@ if one is called there (js.md). So:
   - kwnn: a file's open and release. A submit on another CPU queues
     the job and raises `WASM_IRQ_NN` on CPU 0, whose handler hands the
     queue to the host in order (CPU 0 itself submits behind a non-empty
-    queue); its attach work item runs on CPU 0.
+    queue); its attach work item runs on CPU 0. A task that waits for
+    a job on another CPU looks for it for a while before it sleeps,
+    while its file's jobs are short (devices.md, kwnn).
   - kwusb: no process-context calls. An enqueue, a dequeue or a port
     reset (any context) on another CPU queues its URB, cancel or reset and
     raises `WASM_IRQ_USB` on CPU 0, whose handler sends them in order (an
