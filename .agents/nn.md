@@ -380,7 +380,13 @@ from run to run, so differences of a few percent mean nothing.
   limit asked, because skipping a JSON value walked it token by token;
   counting brackets in one pass made the open 2 ms shorter than the
   browser's own 6 and a limit 0.05 ms, and the tool asks its nine once
-  for a context.
+  for a context. New pages cost the guest dearly (5 ms to write a 256
+  KB filter into freshly mapped memory, 0.5 ms into memory written
+  before), so the tool keeps one room for its filters; and software
+  floats do (20 ms for a 256x256 picture made with `sqrt` and `fmod`),
+  so the tuning's picture is made with integers. A 640x480 blur's graph
+  is built in 25 to 28 ms, 13 to 15 of them the browser's `build()`
+  (40 to 54 before these).
 - A buffer of the program's own memory was 2 to 26 runs of pages for 16
   MiB, one of the device's 1 (kernel/devices.md, kwnn).
 - **Beside a busy guest.** WebNN's promises resolve on the kernel's

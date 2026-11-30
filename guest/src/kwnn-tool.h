@@ -216,6 +216,24 @@ static void blur_caps(kwnn *nn, struct blur *bl)
 	bl->can_fold = kwnn_has_operation(nn, "transpose") && kwnn_has_operation(nn, "reshape");
 }
 
+// Room for a convolution's filter, kept: a constant's bytes are read during kwnn_constant(), and memory that
+// was written before costs no page faults, which were most of a build's time on the guest's side (5 ms for
+// 256 KB of new pages).
+static float *blur_filter(size_t n)
+{
+	static float *room;
+	static size_t have;
+
+	if (n > have) {
+		float *p = realloc(room, n * sizeof(float));
+
+		if (!p)
+			return NULL;
+		room = p, have = n;
+	}
+	return room;
+}
+
 // @y, of @dims (nhwc), with r mirrored elements before and after along @axis; @dims grows.
 static kwnn_operand blur_reflect(kwnn_builder *b, kwnn_operand y, unsigned axis, unsigned r, unsigned dims[4])
 {
@@ -243,22 +261,20 @@ static kwnn_operand blur_conv(kwnn_builder *b, kwnn_operand y, const float *g, i
 	if (zeros) {
 		// Without pad: the convolution's own padding, zeros (whole kernels only).
 		unsigned shape[4] = { c, axis == 1 ? k : 1, axis == 2 ? k : 1, 1 }, r = k / 2, pads[4] = { axis == 1 ? r : 0, axis == 1 ? r : 0, axis == 2 ? r : 0, axis == 2 ? r : 0 };
-		float *f = malloc((size_t)c * k * sizeof(float));
+		float *f = blur_filter((size_t)c * k);
 
 		if (!f)
 			return 0;
 		for (unsigned i = 0; i < c; i++)
 			memcpy(f + (size_t)i * k, g, k * sizeof(float));
-		sum = kwnn_call(b, "conv2d", "[%o, %o, {'inputLayout': 'nhwc', 'filterLayout': 'ohwi', 'groups': %u, 'padding': %*u}]", y,
-				kwnn_constant(b, "float32", shape, 4, f, (size_t)c * k * sizeof(float)), c, 4u, pads);
-		free(f);
-		return sum;
+		return kwnn_call(b, "conv2d", "[%o, %o, {'inputLayout': 'nhwc', 'filterLayout': 'ohwi', 'groups': %u, 'padding': %*u}]", y,
+				 kwnn_constant(b, "float32", shape, 4, f, (size_t)c * k * sizeof(float)), c, 4u, pads);
 	}
 
 	for (int at = 0; at < k; at += step) {
 		int len = k - at < step ? k - at : step;
 		unsigned shape[4] = { c, axis == 1 ? len : 1, axis == 2 ? len : 1, 1 }, start[4] = { 0, 0, 0, 0 }, size[4] = { dims[0], dims[1], dims[2], c };
-		float *f = malloc((size_t)c * len * sizeof(float));
+		float *f = blur_filter((size_t)c * len);
 		kwnn_operand part = y, o;
 
 		if (!f)
@@ -270,7 +286,6 @@ static kwnn_operand blur_conv(kwnn_builder *b, kwnn_operand y, const float *g, i
 			part = kwnn_call(b, "slice", "[%o, %*u, %*u]", y, 4u, start, 4u, size);
 		o = kwnn_call(b, "conv2d", "[%o, %o, {'inputLayout': 'nhwc', 'filterLayout': 'ohwi', 'groups': %u}]", part,
 			      kwnn_constant(b, "float32", shape, 4, f, (size_t)c * len * sizeof(float)), c);
-		free(f);
 		sum = sum ? kwnn_call(b, "add", "[%o, %o]", sum, o) : o;
 	}
 	dims[axis] = n;
@@ -346,7 +361,6 @@ static int blur_plan_fits(const struct blur *bl, const struct blur_plan *plan, i
 	return 1;
 }
 
-static uint8_t *test_picture(int w, int h);
 static int blur_run(struct blur *bl, const uint8_t *src, uint8_t *dst, int w, int h, float *fin, float *fout);
 static double blur_now_ms(void);
 
@@ -361,10 +375,13 @@ static void blur_tune(kwnn *nn, struct blur *bl, struct blur_tuning *t, int w, i
 {
 	int pw = w > 256 ? 256 : w, ph = h > 256 ? 256 : h, class = k > BLUR_CHUNK, best = -1;
 	size_t n = (size_t)pw * ph * 4;
-	uint8_t *src = test_picture(pw, ph), *dst = malloc(n);
-	float *fin = malloc(n * sizeof(float)), *fout = malloc(n * sizeof(float));
 	double t0 = blur_now_ms();
+	uint8_t *src = malloc(n), *dst = malloc(n);
+	float *fin = malloc(n * sizeof(float)), *fout = malloc(n * sizeof(float));
 
+	// Any picture will do for the timing: one made without the guest's (software) floating point.
+	for (size_t i = 0; src && i < n; i++)
+		src[i] = (uint8_t)(i * 2654435761u >> 24);
 	t->ntried = 0;
 	t->probe_w = pw, t->probe_h = ph;
 	for (unsigned i = 0; src && dst && fin && fout && i < BLUR_PLANS; i++) {
