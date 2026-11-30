@@ -755,8 +755,9 @@ them; nn.md has the design, the command stream and the user-space side.
   bit 9 attached or detached); `info(buf, max)` (`struct kwnn_hinfo`: the
   interface version, the largest command stream, buffer count and reply,
   and a text: what the host is, or why it has no accelerator; 0 before
-  the host knows); `open(ctx)` and `close(ctx)` (a file; after `close`
-  returns the host writes nothing of the file's jobs); `submit(job)` (a
+  the host knows); `open(ctx)` and `close(ctx)` (a file; the host ends
+  its context, and its jobs as soon as nothing writes for them);
+  `submit(job)` (a
   `struct kwnn_hjob`, read during the call: ids, the command stream, the
   buffers as `{addr, len}` segments with read and write flags, where the
   reply goes and how long it may be; 0 or a negative errno, and the host
@@ -771,15 +772,33 @@ them; nn.md has the design, the command stream and the user-space side.
   accelerator: ...`). The driver's init queues that work once, for what
   the host decided before the interrupt had a handler.
 - An open file is a context of the host's (an id from a counter). A job
-  (`DRM_IOCTL_KWNN_SUBMIT`) copies the command stream, pins the pages of
-  its buffers (`pin_user_pages_fast()`, with `FOLL_WRITE` for the ones
-  the host fills; at most 1 GiB a job) and gives the host their
-  addresses as segments, runs of adjacent pages. The pages stay pinned
-  until the job has been waited for (`DRM_IOCTL_KWNN_WAIT`, or the
-  submit with `DRM_KWNN_SUBMIT_WAIT`) or the file is closed; the ones
-  the host could write are marked dirty then. The reply lies in a
-  kernel buffer of the size the caller asked for, copied out by the
-  wait.
+  (`DRM_IOCTL_KWNN_SUBMIT`) copies the command stream and gives the host
+  its buffers as segments, runs of adjacent pages. A buffer is memory of
+  the caller, whose pages are pinned (`pin_user_pages_fast()`, with
+  `FOLL_WRITE` for the ones the host fills; at most 1 GiB a job; 34 ns a
+  page with the unpin, 2026-11-30), or a range of a buffer object. The
+  reply lies in a kernel buffer of the size the caller asked for, copied
+  out by the wait (`DRM_IOCTL_KWNN_WAIT`, or the submit with
+  `DRM_KWNN_SUBMIT_WAIT`). A job that does nothing costs 10 us from the
+  guest's ioctl to its return (2026-11-30, Node).
+- Buffer objects (`DRM_IOCTL_KWNN_BO_CREATE`, `_BO_MMAP_OFFSET`, GEM:
+  `DRIVER_GEM`, `drm_gem_private_object_init()`, closed with
+  `DRM_IOCTL_GEM_CLOSE`): zeroed pages of their own (`split_page()`),
+  mapped into the caller with `vm_map_pages()` (shared mappings only),
+  allocated next to each other as far as the allocator has them so: up
+  to 4 MiB one block of the order that holds them, its rest given back;
+  more as a row of 4 MiB blocks, picked from up to 32 more than needed
+  (the rest freed again), and sorted by address. A job names a range by
+  handle and offset and holds a reference; nothing is pinned for it. In
+  a base shell 1, 4 and 16 MiB objects were one run each, where 16 MiB
+  of a program's own memory was 2 to 26 (2026-11-30).
+- The host may write a job's buffers and reply until it has completed
+  the job, and completes every job it took, once, also after the job's
+  file was closed (the browser may still be writing a tensor into the
+  guest's memory). So pins and buffer objects are released only then:
+  by the task that waits for the job, or, for a job whose file was
+  closed (it stays, without a file), by a work item after the reap. The
+  pages the host could write are marked dirty at the unpin.
 - A submit on the host's CPU reaps at once (no interrupt, no sleep for
   a job the host finished during the call), and a waiting task asks the
   host once more before it sleeps. A wait that a signal or a park cycle
@@ -788,7 +807,9 @@ them; nn.md has the design, the command stream and the user-space side.
   timeout is absolute) takes the job later. A job with
   `DRM_KWNN_SUBMIT_EVENT` sends a `struct drm_kwnn_event_done` (`read()`,
   `poll()`), for programs with an event loop.
-- No GEM, so the file operations are `DRM_ACCEL_FOPS` without `mmap`.
+- A device that is detached, or a restored snapshot's, takes no new
+  file (`open` answers -ENODEV) from the moment it is no longer the
+  host's, before the work item has unplugged it.
 - A device unplugged while a file was open keeps its minor until that
   file is closed: a new one is then `accel1`.
 - kw_defconfig: DRM_ACCEL, DRM_ACCEL_KWNN.

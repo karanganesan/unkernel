@@ -284,7 +284,7 @@ holds only `memory`, fixed size, chosen by the host.
 The host writes kernel memory only for `wasm_host_irqs` (and with a
 profile the other CPUs' words, and `kw_prof`'s flags, period and ring
 tails), kwblk and kwnet data, kwinput events, kwsnd's captured PCM,
-kwcam's frames (and a compressed stream's chunks and `struct kwcam_chunk`), kwvsock packets, kwshm requests, kwserial's received bytes, kwbt's received packets, kwusb's IN data, isochronous packet results and completion records (during `wasm_driver_usb_reap`), kwnn's tensor data read back into a job's pinned buffers and its reply (before the job completes) and completion records (during `wasm_driver_nn_reap`), the pages of shmem files exported to it, and WASI results (and all of it for a restored
+kwcam's frames (and a compressed stream's chunks and `struct kwcam_chunk`), kwvsock packets, kwshm requests, kwserial's received bytes, kwbt's received packets, kwusb's IN data, isochronous packet results and completion records (during `wasm_driver_usb_reap`), kwnn's tensor data read back into a job's buffers (pinned pages of its caller, or a buffer object's) and its reply (before the job completes; the browser itself writes a tensor read into a buffer of one run) and completion records (during `wasm_driver_nn_reap`), the pages of shmem files exported to it, and WASI results (and all of it for a restored
 snapshot, before `kw_resume`). It does not write `boot_command_line` or the
 initrd bounds. `node test/wasi-node.ts` checks the WASI side against
 Node's `node:wasi`.

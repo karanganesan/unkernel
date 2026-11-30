@@ -298,6 +298,56 @@ of a 2.1 GHz Xeon without a GPU; ranges over 3 runs.
 Not measured: the guest's CPU on the same work (Open questions, The
 gain), any GPU or NPU backend, macOS, Windows, a phone.
 
+## Measured through the guest (2026-11-30)
+
+`node test/nn/check.mjs --direct` (the base shell in the same headless
+Chromium 158 on the same machine, the guest's `kwbox nn` on the
+browser's WebNN, CPU backend; inline unless said). One run each, with
+ranges where several were made: this host's timings vary by 10 to 20%
+from run to run, so differences of a few percent mean nothing.
+
+- `kwbox nn test` passes all 11 checks on Chromium's 95 operations,
+  inline, in worker mode (the kernel worker's `navigator.ml`) and on 2
+  CPUs. Without the feature the guest has no node, `dmesg` says `kwnn: no
+  accelerator: Error: no navigator.ml on this thread`, and `kwbox nn
+  info` exits 3.
+- **The gain.** The guest's CPU computes floats in software (kwemu.md,
+  softfloat): the benchmark's 3x3 convolution of 32 channels on 128x128
+  (151 M multiply-adds) takes 3.4 to 3.8 s in C in the guest, 0.04 G
+  multiply-adds a second. On the accelerator it takes 6.4 to 9.7 ms:
+  350 to 570 times as fast. The blur, bytes in and out:
+
+  | picture | C on the guest's CPU | accelerator | the page's own WebNN |
+  | --- | --- | --- | --- |
+  | 640x480, sigma 4 (25 taps) | 395-494 ms | 25.7 ms | 25.2 ms |
+  | 1920x1080, sigma 4 | 2535 ms | 164.8 ms | 162.5 ms |
+
+  The two results are equal byte for byte.
+- **What the guest's path costs.** 2% on the 640x480 blur and 1% on the
+  1920x1080 one over the same graph on the page's own `navigator.ml`.
+  Data through an `identity` graph and back, in ms (`kwbox nn bench
+  data`, best median of two passes):
+
+  | each way | the device's memory | the program's memory | the page: `readTensor(t, buffer)` | the page: `readTensor(t)` and a copy |
+  | --- | --- | --- | --- | --- |
+  | 1 MiB | 2.1-2.4 | 2.3-2.7 | 1.9 | 2.5 |
+  | 4 MiB | 7.5 | 7.9-8.7 | 6.9 | 9.3 |
+  | 16 MiB | 32.5 | 35-37 | 32.1 | 43.4 |
+
+  The browser's own copies are the cost: `writeTensor()` 0.6 ms a MiB,
+  a read 1.3 ms a MiB into the caller's buffer and 1.9 into a new one.
+  Before buffer objects and direct reads the guest's 16 MiB took 53 ms.
+- **A job's round trip** (16 bytes in and out): 150 to 240 us against
+  110 to 120 us on the page's own. Of it 61 to 66 us are inside the
+  submit call, 48 of them the browser's three calls (`writeTensor()`
+  14, `dispatch()` 27, `readTensor()` 7; decoding and parsing the
+  command 4), then 93 to 135 us until the read resolves, and 7 to 9 us
+  until the kernel has reaped. A job that does nothing costs 10 us from
+  the guest's ioctl to its return, pinning 34 ns a page (Node, `nntest
+  cost`).
+- A buffer of the program's own memory was 2 to 26 runs of pages for 16
+  MiB, one of the device's 1 (kernel/devices.md, kwnn).
+
 ## Guest interfaces (read 2026-11-30)
 
 What stock builds let an out-of-tree accelerator plug into, on aarch64
@@ -375,19 +425,25 @@ sources.debian.org, pkgs.alpinelinux.org.
   - ioctls in the in-tree drivers' shape: `DRM_IOCTL_KWNN_DEV_QUERY`
     (type, size, pointer, as ethosu's: the limits of a job, the host's
     description), `DRM_IOCTL_KWNN_SUBMIT` (a command stream, the buffers
-    it names by index, each a user pointer and a size, read or written,
-    and room for the reply; with `DRM_KWNN_SUBMIT_WAIT` it waits, with
-    `DRM_KWNN_SUBMIT_EVENT` a DRM event says when the job is done, for
-    programs that `poll()`) and `DRM_IOCTL_KWNN_WAIT` (a job, an
-    absolute timeout, room for its reply).
-  - User memory as ivpu's `BO_CREATE_FROM_USERPTR` and amdxdna take it:
-    the buffers' pages are pinned from the submit until the job has been
-    waited for or its file is closed, and their addresses go to the host
-    as segments (runs of adjacent pages), so a model's weights go from
-    the page cache to the browser, and results come back, with no copy
-    in the kernel. At most 1 GiB a job. GEM buffers and PRIME, for
+    it names by index, read or written, and room for the reply; with
+    `DRM_KWNN_SUBMIT_WAIT` it waits, with `DRM_KWNN_SUBMIT_EVENT` a DRM
+    event says when the job is done, for programs that `poll()`),
+    `DRM_IOCTL_KWNN_WAIT` (a job, an absolute timeout, room for its
+    reply), and `DRM_IOCTL_KWNN_BO_CREATE` and `_BO_MMAP_OFFSET` (a
+    buffer object, as ethosu's and rocket's).
+  - A buffer is user memory, as ivpu's `BO_CREATE_FROM_USERPTR` and
+    amdxdna take it (its pages pinned for the job, at most 1 GiB a job),
+    or a range of a buffer object: a GEM object whose pages the driver
+    allocates next to each other, mapped into the program. Either way
+    the addresses go to the host as segments (runs of adjacent pages),
+    so a model's weights go from the page cache to the browser, and
+    results come back, with no copy in the kernel; a buffer object is
+    mostly one run, which the host needs no copy for either. PRIME, for
     tensors that are another device's dma-bufs (a camera frame of kwcam,
-    a virtio-gpu resource), come later (Work packages, 9).
+    a virtio-gpu resource), comes later (Work packages, 9).
+  - The host may write a job's buffers until it has completed the job,
+    and completes every job once, also after its file was closed: pins
+    and buffer objects are released only then (kernel/devices.md).
   - A wait that a signal or a park cycle interrupts must not restart
     the submit, which would submit again: the ioctl returns 0 with
     status `-EINPROGRESS`, and the library waits with
@@ -436,8 +492,18 @@ sources.debian.org, pkgs.alpinelinux.org.
     detaches the device if that fails.
   - A buffer of one segment goes to WebNN as a `Uint8Array` view on the
     guest's memory (the form the draft names for a part of a
-    `WebAssembly.Memory`), shared or not; one of several is gathered
-    first, and a tensor read is scattered into its segments.
+    `WebAssembly.Memory`), shared or not: to read (`writeTensor()`,
+    `constant()`), and as a tensor read's destination (`readTensor()`'s
+    `outputData`: the browser writes the guest's memory itself, which
+    in Chromium 158 is also a third faster for 16 MiB than its read
+    into a new buffer: Measured). One of several segments is gathered
+    into a buffer the host keeps, or read into a spare one and
+    scattered.
+  - Since the browser may still be writing when a file is closed or the
+    device goes, a job is completed only once nothing writes for it:
+    `NnDevice.abort()` ends one at once, or when its direct reads have
+    settled, and the kernel keeps the job's memory until it has reaped
+    it.
   - Not in snapshots: a restore is a new host (the notifier above).
 - **Command stream** (`nn/PROTOCOL.md`): a job is JSON messages run in
   order, plus the buffers they name by index; the reply is JSON. The
@@ -463,7 +529,10 @@ sources.debian.org, pkgs.alpinelinux.org.
   is touched. Builder calls collect in a job that goes with the next
   describe or build; a constant's data is read during the call, as
   WebNN's `constant()` reads it (up to 64 KiB copied into the job, more
-  sent at once as a buffer). `KWNN_OPTIONS` (JSON) gives the context
+  sent at once as a buffer). `kwnn_alloc()` gives memory of the device (a
+  buffer object, mapped): any range of it passed to `kwnn_compute()` or
+  a tensor write or read goes by handle, in place. Other memory works
+  everywhere too, pinned for each job. `KWNN_OPTIONS` (JSON) gives the context
   options of a program that passes none, so a user steers an unmodified
   one; `KWNN_DEVICE` names the node; `KWNN_DEBUG=1` logs every job. Only
   linked into `kwbox` so far: the shared library, `kwnn.pc` and a socket
@@ -475,9 +544,10 @@ sources.debian.org, pkgs.alpinelinux.org.
   devices), `test` (small graphs of each kind checked against C:
   operations by name, constants, tensors, jobs not waited for, what the
   browser refuses; operations the context lacks are skipped), `bench` (a
-  job's round trip, data in and out, a convolution against the same in
-  C on the guest's CPU) and `blur` (The demo). Each exits 3 with one
-  line where there is no accelerator.
+  job's round trip and data in and out, each in the program's memory
+  and in the device's, and a convolution against the same in C on the
+  guest's CPU) and `blur` (The demo). Each exits 3 with one line where
+  there is no accelerator.
 - **SDK** (`createKernel({ nn })`, `vm.nn`): `true`, or `{ ml, builder,
   fake, contextOptions, maxBytes, describe, log }`. `ml` is anything of
   `navigator.ml`'s shape; `fake` puts `FakeMl` there (`js/core/nn-fake.ts`:
@@ -488,8 +558,9 @@ sources.debian.org, pkgs.alpinelinux.org.
   without `ml` or `navigator.ml` the probe fails and says so.
   `vm.nn.status` (probing, attached, or absent and why), `ready`,
   `stats` (files, jobs, graphs and their build time, bytes of constants
-  and tensors, refused operations by name, losses, buffers given as
-  views and copied), `contexts` (per open file: what its graphs ran on
+  and tensors, refused operations by name, losses; of the device: jobs
+  aborted, buffers given as views and copied, their segments, and where
+  a job's time went), `contexts` (per open file: what its graphs ran on
   by `MLGraph.devices`, bytes held). `maxBytes` bounds what one file may
   hold in the browser (4 GiB by default).
 - **In the guest**: `kwbox nn` is in the kw layer; `/usr/lib/kw/rc`'s
@@ -726,15 +797,25 @@ Each ends with its check. 0 decides whether the rest is worth building.
 - **webnn-native's `webnn.h` as the library's API**, so that OpenCV's
   WebNN backend runs: dormant since 2023, on a draft from before
   MLTensor, and a compile-time option Debian does not enable.
+- **Ending a closed file's jobs at once** (the host forgetting them in
+  `close`, the kernel freeing their pages): right while the host copied
+  every tensor itself, and wrong once the browser writes a read into the
+  guest's memory, since nothing can call that write back. A job's memory
+  now lives until the host has completed it (kernel/devices.md, kwnn).
+- **Yielding to the host's event loop a few times before a waiting task
+  sleeps** (`wasm_yield()` in the wait, as storage drivers poll before
+  they sleep): the round trip stayed within its noise at 3, 8 and 20
+  turns (2026-11-30), and the task holds the CPU meanwhile.
+- **Keeping a program's pages pinned between jobs** (a cache by address):
+  pinning is 34 ns a page, and a mapping that changed under the cache
+  would need an MMU notifier. A buffer object is the stable form.
 
 ## Open questions
 
-- **The gain** (package 0). The guest's CPU on a real model has not
-  been measured against the host's: this session could not fetch the
-  benchmark tools. Pure computation in the guest is well behind native
-  (README.md, Benchmarks), and on a Linux host WebNN is XNNPACK at
-  native speed on every core, so a gain is expected even without a GPU;
-  its size is the reason to build or not.
+- **The gain on a real model.** A convolution and the blur are 15 to
+  570 times as fast as C on the guest's CPU (Measured through the
+  guest); a whole model through LiteRT or ONNX Runtime in the guest,
+  against the same on the accelerator, waits for the plug-ins.
 - **Real GPUs and NPUs**: nothing here ran on one. Core ML compiles
   cold in 16-85 s for some models (a comment on issue 807), which a
   blocking `build` in a framework's session set-up would feel; build
@@ -784,7 +865,17 @@ Each ends with its check. 0 decides whether the rest is worth building.
   GPL 3: the maintainer's call. The Vulkan headers the ICD is built
   against are Apache-2.0 OR MIT, so the question has not come up here.
 - **`maxBytes`**: what one open file may hold in the browser's GPU
-  process, whose loss ends every context. No default chosen.
+  process, whose loss ends every context. 4 GiB by default, a guess.
+- **Buffer objects over 4 MiB** are one run only while the allocator
+  has a row of free 4 MiB blocks; on a guest that has run for long that
+  was not measured. `CONTIG_ALLOC` (off: it needs CMA or memory
+  hot-remove) would allocate such a range by moving pages.
+- **A busy guest.** WebNN's promises resolve on the kernel's thread,
+  which yields to the host every 20 ms while user code runs
+  (kernel.md, IRQs and time), so a job not waited for by a sleeping
+  task can end up to 20 ms late. Not measured; a worker of its own for
+  WebNN, completing through the shared interrupt word, would end that
+  in worker mode.
 
 ## References
 
