@@ -493,17 +493,28 @@ static int blur_run(struct blur *bl, const uint8_t *src, uint8_t *dst, int w, in
 	return 0;
 }
 
-// A picture with edges, gradients and fine detail, so that a blur shows.
+// A picture with edges, gradients and fine detail, so that a blur shows: a gradient, a chequerboard, rings
+// 6 wide every 48 from the centre (a pixel at distance d is on one when fmod(d, 48) < 6) and dark diagonals.
+// In integers, since the guest's floats are software: with X = 2x - w, Y = 2y - h and q = X*X + Y*Y the
+// distance is sqrt(q) / 2, so the pixel is on a ring when q < (96 m + 12)^2 for m = floor(sqrt(q) / 96).
 static uint8_t *test_picture(int w, int h)
 {
 	uint8_t *p = malloc((size_t)w * h * 4);
 
-	for (int y = 0; y < h; y++)
+	for (int y = 0; p && y < h; y++) {
+		int64_t s = 0;	/* floor(sqrt(q)) of the pixel before: the next one's is near */
+
 		for (int x = 0; x < w; x++) {
 			uint8_t *px = p + ((size_t)y * w + x) * 4;
-			int check = ((x / 32) ^ (y / 32)) & 1;
-			double dx = x - w * 0.5, dy = y - h * 0.5, d = sqrt(dx * dx + dy * dy);
-			int ring = fmod(d, 48) < 6;
+			int check = ((x / 32) ^ (y / 32)) & 1, ring;
+			int64_t X = 2 * x - w, Y = 2 * y - h, q = X * X + Y * Y, edge;
+
+			while (s * s > q)
+				s--;
+			while ((s + 1) * (s + 1) <= q)
+				s++;
+			edge = 96 * (s / 96) + 12;
+			ring = q < edge * edge;
 			px[0] = ring ? 255 : (uint8_t)(x * 255 / (w > 1 ? w - 1 : 1));
 			px[1] = ring ? 255 : check ? 220 : 40;
 			px[2] = ring ? 255 : (uint8_t)(y * 255 / (h > 1 ? h - 1 : 1));
@@ -511,6 +522,7 @@ static uint8_t *test_picture(int w, int h)
 			if (((x + y) & 15) == 0)
 				px[0] = px[1] = px[2] = 0;
 		}
+	}
 	return p;
 }
 
