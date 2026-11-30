@@ -19,7 +19,7 @@
 //          convolution against C on the guest's CPU
 //
 //   node test/nn/check.mjs [--worker] [--cpus N] [--no-feature] [--steps info,test,blur,bench] [--size WxH] [--sigma S] [--direct]
-//        [--cmd SHELL] [--options JSON] [--kernel FILE] [--mem MIB] [--browser BIN] [--flags "FLAG ..."] [--timeout S] [--out DIR]
+//        [--gui WxH] [--cmd SHELL] [--options JSON] [--kernel FILE] [--mem MIB] [--browser BIN] [--flags "FLAG ..."] [--timeout S] [--out DIR]
 //
 // --worker boots in worker mode: WebNN's end is then the kernel worker's
 // navigator.ml. --cpus N boots the SMP kernel. --no-feature starts Chrome
@@ -29,7 +29,11 @@
 // with no guest: the difference is what the guest's path costs. --options
 // gives the guest's programs MLContextOptions (nn.contextOptions), e.g.
 // '{"powerPreference":"high-performance"}'. --cmd runs one more command in
-// the guest. --out DIR keeps the page's log and Chrome's stderr.
+// the guest. --gui WxH gives the guest a display of that size and runs the
+// tool's window on it (`kwbox nn gui`): it must blur, compute the same in C
+// with the same result, run its tests and quit; with --out its pictures
+// are kept (gui-blur.png, gui-compare.png, gui-drift.png, gui-tests.png,
+// gui-info.png). --out DIR keeps the page's log and Chrome's stderr.
 //
 // The browser: BIN, $CHROME, else the newest Playwright Chromium; started
 // as test/nn/probe.mjs starts it (--enable-unsafe-swiftshader: WebNN's
@@ -98,7 +102,8 @@ const server = createServer(async (req, res) => {
 		if (p === "/log") {
 			appendFileSync(join(out, "page.log"), body + "\n");
 			if (has("--verbose")) console.log(`page: ${body}`);
-		} else if (p === "/result") resolveResult(body.toString());
+		} else if (p.startsWith("/file/") && /^[\w.-]+$/.test(p.slice(6))) writeFileSync(join(out, p.slice(6)), body);
+		else if (p === "/result") resolveResult(body.toString());
 		return;
 	}
 	if (p === "/img/unkernel.wasm") return sendFile(res, kernel, "application/wasm");
@@ -130,7 +135,7 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 
 const query = new URLSearchParams();
 if (has("--worker")) query.set("worker", "1");
-for (const name of ["cpus", "mem", "steps", "size", "sigma", "cmd", "options"]) if (opt(`--${name}`)) query.set(name, opt(`--${name}`));
+for (const name of ["cpus", "mem", "steps", "size", "sigma", "cmd", "options", "gui"]) if (opt(`--${name}`)) query.set(name, opt(`--${name}`));
 if (has("--direct")) query.set("direct", "1");
 const pageUrl = `http://127.0.0.1:${server.address().port}/test/check.html?${query}`;
 const flags = [
@@ -229,6 +234,13 @@ if (feature) {
 	}
 }
 if (st.cmd) show("cmd");
+if (r.gui) {
+	console.log(`-- the window (kwbox nn gui on a ${r.gui.size ?? "?"} display)`);
+	console.log((r.gui.error ?? r.gui.log.trimEnd().split("\n").filter((l) => !/ blur sigma/.test(l) || /ms=/.test(l)).slice(0, 4).concat(r.gui.log.match(/kwnn gui: (cpu|tests|quit)[^\n]*/g) ?? []).join("\n")).replace(/^/gm, "   "));
+	const blurs = [...r.gui.log?.matchAll(/blur sigma=[\d.]+ taps=\d+ ms=([\d.]+)/g) ?? []].map((m) => Number(m[1]));
+	report("the window", !r.gui.error && blurs.length > 3 && /tests passed=\d+ skipped=\d+ failed=0/.test(r.gui.log) && /cpu ms=[\d.]+ worst=[01]$/m.test(r.gui.log) && /quit after/.test(r.gui.log),
+		blurs.length ? `${blurs.length} blurs, the fastest ${Math.min(...blurs).toFixed(1)} ms${keep ? `; pictures in ${out}` : ""}` : "");
+}
 if (r.stats) console.log(`   host: ${r.stats.opened} files, ${r.stats.jobs} jobs (${r.stats.failed} failed), ${r.stats.graphs} graphs built in ${r.stats.buildMs.toFixed(0)} ms, ${r.stats.dispatches} dispatches, refused: ${JSON.stringify(r.stats.refused)}` +
 	(r.stats.device?.submitted ? `; buffers: ${r.stats.device.views} as views, ${r.stats.device.copies} copied (${r.stats.device.copyMs.toFixed(1)} ms), ${r.stats.device.segments} segments; ` +
 		`a job on average: ${(r.stats.device.submitMs / r.stats.device.submitted * 1000).toFixed(0)} us in the submit call, ${(r.stats.device.flightMs / r.stats.device.submitted * 1000).toFixed(0)} us until done, ${(r.stats.device.reapMs / r.stats.device.submitted * 1000).toFixed(0)} us until reaped` : ""));

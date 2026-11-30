@@ -122,13 +122,15 @@ objs=()
 rm -rf "$obj"
 mkdir -p "$obj"
 for t in "${tools[@]}"; do
-	"${cc_guest[@]}" -c "-Dmain=${t}_main" -o "$obj/$t.o" "$guest/src/$t.c"
+	"${cc_guest[@]}" -c "-Dmain=${t}_main" -DKWNN_GUI -o "$obj/$t.o" "$guest/src/$t.c"
 	objs+=("$obj/$t.o")
 done
 "${cc_guest[@]}" -c -DVTEST_BRIDGE_STREAM_ONLY -Dmain=vtest_bridge_main -o "$obj/vtest-bridge.o" "$root/gl/bridge/vtest-bridge.c"
-# kwnn's library (nn/lib, .agents/nn.md), which kwbox nn is built on.
+# kwnn's library (nn/lib, .agents/nn.md), which kwbox nn is built on, and
+# its window (kwbox nn gui: kwnn.c calls it, built with -DKWNN_GUI).
 "${cc_guest[@]}" -c -o "$obj/libkwnn.o" "$root/nn/lib/kwnn.c"
-"${cc_guest[@]}" -o "$layer/usr/bin/kwbox" "$guest/src/kwbox.c" "${objs[@]}" "$obj/vtest-bridge.o" "$obj/libkwnn.o"
+"${cc_guest[@]}" -c -Dmain=kwnn_gui_main -o "$obj/kwnn-gui.o" "$guest/src/kwnn-gui.c"
+"${cc_guest[@]}" -o "$layer/usr/bin/kwbox" "$guest/src/kwbox.c" "${objs[@]}" "$obj/vtest-bridge.o" "$obj/libkwnn.o" "$obj/kwnn-gui.o"
 rm -rf "$obj"
 # kwnn's Python binding (nn/py: WebNN by its own names, over the device's
 # ioctls), where the layer's profile puts it on PYTHONPATH and where

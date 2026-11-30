@@ -8,7 +8,9 @@
 // steps=NAME,NAME (of info, test, blur, bench), size=WxH and sigma=S (the
 // blur), cmd=SHELL (one more step, "cmd"), direct=1 (the same blur on
 // navigator.ml from this page, for the guest's overhead), options=JSON
-// (MLContextOptions for the guest's programs: nn.contextOptions).
+// (MLContextOptions for the guest's programs: nn.contextOptions), gui=WxH
+// (a display of that size and the tool's window on it, `kwbox nn gui`:
+// its blur, then the same in C, a picture of each posted as a PNG).
 const q = new URLSearchParams(location.search);
 const { createKernel } = await import("/js/web.ts");
 const t0 = performance.now();
@@ -76,14 +78,58 @@ async function directBlur(options) {
 	return { buildMs, firstMs: times[0], bestMs: Math.min(...times.slice(1)), devices: graph.devices ? [...graph.devices] : null };
 }
 
+/** The tool's window on the display: what it logged, and a PNG of the blur page before and after the blur in C. */
+async function window_(vm, [w, h]) {
+	const p = await vm.spawn("kwbox", ["nn", "gui", "--log"], { pty: false });
+	let out = "";
+	void (async () => {
+		const dec = new TextDecoder();
+		for await (const b of p.stdout) out += dec.decode(b, { stream: true });
+	})().catch(() => {});
+	void p.stderr.cancel();
+	const until = async (re, ms = 120000) => {
+		for (const end = performance.now() + ms; performance.now() < end; await new Promise((r) => setTimeout(r, 30))) if (re.test(out)) return;
+		throw new Error(`the window did not log ${re}: ${out}`);
+	};
+	const shot = async (name) => {
+		await new Promise((r) => setTimeout(r, 500));
+		const f = await vm.readFrame();
+		if (!f) return;
+		const cv = new OffscreenCanvas(f.width, f.height);
+		cv.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(f.data), f.width, f.height), 0, 0);
+		await post(`/file/${name}.png`, await cv.convertToBlob({ type: "image/png" }));
+	};
+	const key = (code) => (vm.evdev.key(code, true), vm.evdev.key(code, false));
+	await until(/kwnn gui: blur [^\n]*\n/);
+	// A few more blurs, so that the time shown is not the first one's.
+	key(106), await until(/sigma=4\.5/), key(105), await until(/sigma=4\.5[^]*sigma=4\.0/);
+	await shot("gui-blur");
+	key(46); // C: the same blur in C
+	await until(/kwnn gui: cpu ms=/, 300000);
+	await shot("gui-compare");
+	key(57); // Space: drift
+	await new Promise((r) => setTimeout(r, 3000));
+	await shot("gui-drift");
+	key(57), key(3); // the Test page
+	await until(/kwnn gui: tests /, 300000);
+	await shot("gui-tests");
+	key(4);
+	await shot("gui-info");
+	key(1);
+	await p.ended;
+	return { log: out, size: `${w}x${h}` };
+}
+
 async function main() {
 	const result = { steps: {}, userAgent: navigator.userAgent, ml: "ml" in navigator, isolated: crossOriginIsolated };
 	const steps = (q.get("steps") || "info,test,blur,bench").split(",").filter(Boolean);
 	const options = q.get("options") ? JSON.parse(q.get("options")) : undefined;
 	log(`navigator.ml ${result.ml ? "is there" : "is not there"}; cross-origin isolated: ${crossOriginIsolated}`);
+	const gui = q.get("gui")?.split("x").map(Number);
 	const vm = await createKernel({
 		kernel: "/img/unkernel.wasm",
 		nn: options ? { contextOptions: options } : true,
+		...(gui ? { display: { width: gui[0], height: gui[1] } } : {}),
 		worker: q.has("worker"),
 		...(q.get("cpus") ? { cpus: Number(q.get("cpus")) } : {}),
 		memoryMiB: Number(q.get("mem") || 1024),
@@ -112,6 +158,7 @@ async function main() {
 	if (steps.includes("blur")) await run("blur", `kwbox nn blur -c -s ${sigma} test:${W}x${H} /tmp/blur.ppm 2>&1 && wc -c < /tmp/blur.ppm`);
 	if (steps.includes("bench")) await run("bench", "kwbox nn bench 2>&1");
 	if (q.get("cmd")) await run("cmd", q.get("cmd"));
+	if (gui) result.gui = await window_(vm, gui).catch((e) => ({ error: String(e?.message || e) }));
 	if (q.has("direct") && result.ml) {
 		try {
 			result.direct = await directBlur(options);

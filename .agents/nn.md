@@ -1,10 +1,11 @@
 # Guest neural networks on WebNN (kwnn)
 
 Built: the kernel's device, the host, the command stream, the C library,
-`kwbox nn` and the Python binding (Parts), tested on a JavaScript
-stand-in for WebNN (`pnpm test:nn`) and on Chromium's (`node
-test/nn/check.mjs`; testing.md). Planned: the framework plug-ins, the GUI
-demo and the page (Parts planned). `test/nn/probe.mjs` and
+`kwbox nn` with its window and the Python binding (Parts), tested on a
+JavaScript stand-in for WebNN (`pnpm test:nn`, `node
+test/nn/gui-check.mjs`) and on Chromium's (`node test/nn/check.mjs`;
+testing.md). Planned: the framework plug-ins, a GTK window and the page
+(Parts planned). `test/nn/probe.mjs` and
 `test/nn/blur.mjs` ask a browser's WebNN directly, with no guest.
 
 `createKernel({ nn: true })` in a browser whose `navigator.ml` can make a
@@ -555,8 +556,9 @@ sources.debian.org, pkgs.alpinelinux.org.
   browser refuses; operations the context lacks are skipped), `bench` (a
   job's round trip and data in and out, each in the program's memory
   and in the device's, and a convolution against the same in C on the
-  guest's CPU) and `blur` (The demo). Each exits 3 with one line where
-  there is no accelerator.
+  guest's CPU), `blur` and `gui`, a window (The demo). Each exits 3 with
+  one line where there is no accelerator, but the window, which then
+  blurs in C.
 - **SDK** (`createKernel({ nn })`, `vm.nn`): `true`, or `{ ml, builder,
   fake, contextOptions, maxBytes, describe, log }`. `ml` is anything of
   `navigator.ml`'s shape; `fake` puts `FakeMl` there (`js/core/nn-fake.ts`:
@@ -659,8 +661,7 @@ image uint8 [1, H, W, 4] -> cast float32 -> pad (reflection, radius r)
 
 The two convolutions are depthwise (each channel by itself) with the 1-D
 Gaussian as their constant filter; bytes go in and come out, so 4 bytes a
-pixel cross, not 16. In the Python binding (C is the same calls through
-`kwnn_op()`):
+pixel cross, not 16. In the Python binding:
 
 ```python
 import kwnn                                # kwnn.NoDevice without the node
@@ -677,31 +678,39 @@ y = b.pad(b.cast(x, "float32"), [0, r, r, 0], [0, r, r, 0],
 y = b.conv2d(b.conv2d(y, row, dw), col, dw)
 y = b.cast(b.roundEven(b.clamp(y, {"minValue": 0, "maxValue": 255})), "uint8")
 graph = b.build({"blurred": y})
-tin = ctx.createTensor({**u8, "writable": True})
-tout = ctx.createTensor({**u8, "readable": True})
-ctx.writeTensor(tin, pixels)               # these three leave as one job
-ctx.dispatch(graph, {"image": tin}, {"blurred": tout})
-blurred = ctx.readTensor(tout)
+blurred = graph.compute({"image": pixels})["blurred"]   # one job
 ```
 
-What gets shown, all programs in the guest:
+In C the same calls go through `kwnn_call()` (`guest/src/kwnn-tool.h`,
+which the command and the window share).
+
+What shows it, all programs in the guest:
 
 - `kwbox nn info`: is there a device, what is behind it, what it takes.
-- `nn-blur [-s SIGMA] [--cpu] IN OUT` (`nn/demo/blur.c`, built by `cc
-  blur.c $(pkg-config --cflags --libs kwnn) -lm`; PNM in and out): the
-  graph above through `kwnn.h`, and with `--cpu` the same blur in C on
-  the guest's CPU, each with its time. Without a device it says so and
-  takes the CPU path.
-- **Blur** (`nn/demo/blur.py`, GTK 4 through PyGObject, a window on the
-  page's Wayland desktop and a tile in the launcher's Media folder):
-  a picture or the camera (`/dev/video0`, kwcam), a strength slider, a
-  switch between the accelerator and the CPU, and a line saying where
-  the last frame ran and how long it took. The page ships it as text, as
-  every launcher app (web.md, Launcher); it needs `python3-gi`,
-  `gir1.2-gtk-4.0` and `python3-numpy`.
-- Later, background blur: a segmentation model through LiteRT and the
-  delegate picks the person, the graph above blurs the rest. That is
-  the frameworks' path (packages 6 and 7).
+- `kwbox nn blur [-s SIGMA] [-c] IN.ppm|test:WxH OUT.ppm`: the graph
+  above on the accelerator, the picture and the result in the device's
+  memory, and with `-c` the same blur in C on the guest's CPU, with both
+  times and the largest difference between the two results.
+- `kwbox nn gui` (`guest/src/kwnn-gui.c`): a window on the display
+  (`/dev/fb0` and the evdev keyboard and pointer, as glimmer: no toolkit,
+  so it is in every image and the base shell). Three pages: **Blur** (the
+  picture beside its blur, a slider for sigma, the time of the last blur
+  and of the graph's build, where it ran; Space lets the picture drift
+  and counts the frames; C computes the same blur in C, a few rows at a
+  time so that the window stays live, and says how many times as fast
+  the accelerator was and whether the results are equal), **Test** (the
+  tool's tests, a line each) and **Info** (the device, the data types,
+  every operation). Each blur is a job not waited for, its event taken
+  with `poll()` beside the input devices. Without an accelerator it says
+  so, with the reason, and blurs in C. On Chromium's WebNN a 500x400
+  blur took 15 to 18 ms and the drift ran at 54 frames a second, 12 times
+  as fast as the 253 ms in C (2026-11-30, `node test/nn/check.mjs --gui
+  1280x720`).
+- Planned: a GTK 4 window in Python (`nn/demo/blur.py`, PyGObject, on the
+  page's Wayland desktop) with a picture or the camera (`/dev/video0`,
+  kwcam), and later background blur: a segmentation model through LiteRT
+  and the delegate picks the person, the graph above blurs the rest (the
+  frameworks' path, packages 6 and 7).
 
 The graph on the host's side alone (`node test/nn/blur.mjs`: the same
 machine and Chromium as Measured, the CPU backend, RGBA,

@@ -1,0 +1,799 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Karan Ganesan <hey@karanganesan.com>
+/*
+ * kwnn gui: a window on the guest's neural network accelerator (kwnn, the
+ * host's WebNN; .agents/nn.md), `kwbox nn gui`. It draws on the display
+ * (/dev/fb0, kwfb) and reads the evdev keyboard and pointer (kwinput), as
+ * glimmer does, so it runs in every image and in the base shell; it needs
+ * a display (the page, or the CLI's --display).
+ *
+ *   kwnn gui [--log] [--size WxH] [PICTURE.ppm]
+ *
+ * Three pages (1, 2, 3 or Tab, or a click on their names):
+ *
+ *   Blur   a picture and its Gaussian blur, computed by the accelerator as
+ *          a WebNN graph (kwnn-tool.h: bytes in, two convolutions, bytes
+ *          out). Left and Right, or the slider, change sigma; Space lets
+ *          the picture drift, blurred again for every frame, and counts
+ *          the frames; C computes the same blur in C on the guest's CPU,
+ *          a few rows at a time, and compares time and result. Every blur
+ *          is a job not waited for: the window stays live and takes the
+ *          job's event from the device's file with poll().
+ *   Test   the tool's tests (kwnn.c: operations by name, constants,
+ *          tensors, events, what the browser refuses), one line each;
+ *          R runs them again.
+ *   Info   the device, what the host says it is, the data types with
+ *          their sizes, and every operation the browser has.
+ *
+ * Esc or Q quits. Without an accelerator (a browser without WebNN) it says
+ * so, with the reason kwnn_open() gave, and the blur runs in C alone.
+ *
+ * The picture is the tool's generated one unless a PPM is given; it is
+ * blurred at --size (default: what fits the display, at most 640x400).
+ * --log prints what happens, a line each starting "kwnn gui: " (ready, each
+ * blur's time, the C blur's, the tests' counts), for test/nn.test.ts.
+ */
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+
+#include "kwnn-tool.h"
+
+#define BITS(n) (((n) + 8 * sizeof(long) - 1) / (8 * sizeof(long)))
+#define TEST(bit, arr) (((arr)[(bit) / (8 * sizeof(long))] >> ((bit) % (8 * sizeof(long)))) & 1)
+
+enum { BG = 0x0f1318, PANEL = 0x181e26, EDGE = 0x2b3441, TEXT = 0xdbe2ea, DIM = 0x8693a6, ACCENT = 0x4cc2ff, GOOD = 0x5fd38d, BAD = 0xff6b6b, WARN = 0xf2c94c };
+
+/* 5x7 glyphs, ASCII 32..126; bit 4 is the leftmost column. */
+static const uint8_t font[95][7] = {
+	['!' - 32] = { 4, 4, 4, 4, 4, 0, 4 }, ['"' - 32] = { 10, 10, 10, 0, 0, 0, 0 }, ['#' - 32] = { 10, 10, 31, 10, 31, 10, 10 },
+	['$' - 32] = { 4, 15, 20, 14, 5, 30, 4 }, ['%' - 32] = { 24, 25, 2, 4, 8, 19, 3 }, ['&' - 32] = { 12, 18, 20, 8, 21, 18, 13 },
+	['\'' - 32] = { 4, 4, 8, 0, 0, 0, 0 }, ['(' - 32] = { 2, 4, 8, 8, 8, 4, 2 }, [')' - 32] = { 8, 4, 2, 2, 2, 4, 8 },
+	['*' - 32] = { 0, 4, 21, 14, 21, 4, 0 }, ['+' - 32] = { 0, 4, 4, 31, 4, 4, 0 }, [',' - 32] = { 0, 0, 0, 0, 12, 4, 8 },
+	['-' - 32] = { 0, 0, 0, 31, 0, 0, 0 }, ['.' - 32] = { 0, 0, 0, 0, 0, 12, 12 }, ['/' - 32] = { 0, 1, 2, 4, 8, 16, 0 },
+	['0' - 32] = { 14, 17, 19, 21, 25, 17, 14 }, ['1' - 32] = { 4, 12, 4, 4, 4, 4, 14 }, ['2' - 32] = { 14, 17, 1, 2, 4, 8, 31 },
+	['3' - 32] = { 31, 2, 4, 2, 1, 17, 14 }, ['4' - 32] = { 2, 6, 10, 18, 31, 2, 2 }, ['5' - 32] = { 31, 16, 30, 1, 1, 17, 14 },
+	['6' - 32] = { 6, 8, 16, 30, 17, 17, 14 }, ['7' - 32] = { 31, 1, 2, 4, 8, 8, 8 }, ['8' - 32] = { 14, 17, 17, 14, 17, 17, 14 },
+	['9' - 32] = { 14, 17, 17, 15, 1, 2, 12 }, [':' - 32] = { 0, 12, 12, 0, 12, 12, 0 }, [';' - 32] = { 0, 12, 12, 0, 12, 4, 8 },
+	['<' - 32] = { 2, 4, 8, 16, 8, 4, 2 }, ['=' - 32] = { 0, 0, 31, 0, 31, 0, 0 }, ['>' - 32] = { 8, 4, 2, 1, 2, 4, 8 },
+	['?' - 32] = { 14, 17, 1, 2, 4, 0, 4 }, ['@' - 32] = { 14, 17, 1, 13, 21, 21, 14 },
+	['A' - 32] = { 14, 17, 17, 31, 17, 17, 17 }, ['B' - 32] = { 30, 17, 17, 30, 17, 17, 30 }, ['C' - 32] = { 14, 17, 16, 16, 16, 17, 14 },
+	['D' - 32] = { 28, 18, 17, 17, 17, 18, 28 }, ['E' - 32] = { 31, 16, 16, 30, 16, 16, 31 }, ['F' - 32] = { 31, 16, 16, 30, 16, 16, 16 },
+	['G' - 32] = { 14, 17, 16, 23, 17, 17, 15 }, ['H' - 32] = { 17, 17, 17, 31, 17, 17, 17 }, ['I' - 32] = { 14, 4, 4, 4, 4, 4, 14 },
+	['J' - 32] = { 7, 2, 2, 2, 2, 18, 12 }, ['K' - 32] = { 17, 18, 20, 24, 20, 18, 17 }, ['L' - 32] = { 16, 16, 16, 16, 16, 16, 31 },
+	['M' - 32] = { 17, 27, 21, 21, 17, 17, 17 }, ['N' - 32] = { 17, 17, 25, 21, 19, 17, 17 }, ['O' - 32] = { 14, 17, 17, 17, 17, 17, 14 },
+	['P' - 32] = { 30, 17, 17, 30, 16, 16, 16 }, ['Q' - 32] = { 14, 17, 17, 17, 21, 18, 13 }, ['R' - 32] = { 30, 17, 17, 30, 20, 18, 17 },
+	['S' - 32] = { 15, 16, 16, 14, 1, 1, 30 }, ['T' - 32] = { 31, 4, 4, 4, 4, 4, 4 }, ['U' - 32] = { 17, 17, 17, 17, 17, 17, 14 },
+	['V' - 32] = { 17, 17, 17, 17, 17, 10, 4 }, ['W' - 32] = { 17, 17, 17, 21, 21, 21, 10 }, ['X' - 32] = { 17, 17, 10, 4, 10, 17, 17 },
+	['Y' - 32] = { 17, 17, 17, 10, 4, 4, 4 }, ['Z' - 32] = { 31, 1, 2, 4, 8, 16, 31 },
+	['[' - 32] = { 14, 8, 8, 8, 8, 8, 14 }, ['\\' - 32] = { 0, 16, 8, 4, 2, 1, 0 }, [']' - 32] = { 14, 2, 2, 2, 2, 2, 14 },
+	['^' - 32] = { 4, 10, 17, 0, 0, 0, 0 }, ['_' - 32] = { 0, 0, 0, 0, 0, 0, 31 }, ['`' - 32] = { 8, 4, 2, 0, 0, 0, 0 },
+	['a' - 32] = { 0, 0, 14, 1, 15, 17, 15 }, ['b' - 32] = { 16, 16, 22, 25, 17, 17, 30 }, ['c' - 32] = { 0, 0, 14, 16, 16, 17, 14 },
+	['d' - 32] = { 1, 1, 13, 19, 17, 17, 15 }, ['e' - 32] = { 0, 0, 14, 17, 31, 16, 14 }, ['f' - 32] = { 6, 9, 8, 28, 8, 8, 8 },
+	['g' - 32] = { 0, 0, 15, 17, 15, 1, 14 }, ['h' - 32] = { 16, 16, 22, 25, 17, 17, 17 }, ['i' - 32] = { 4, 0, 12, 4, 4, 4, 14 },
+	['j' - 32] = { 2, 0, 6, 2, 2, 18, 12 }, ['k' - 32] = { 16, 16, 18, 20, 24, 20, 18 }, ['l' - 32] = { 12, 4, 4, 4, 4, 4, 14 },
+	['m' - 32] = { 0, 0, 26, 21, 21, 17, 17 }, ['n' - 32] = { 0, 0, 22, 25, 17, 17, 17 }, ['o' - 32] = { 0, 0, 14, 17, 17, 17, 14 },
+	['p' - 32] = { 0, 0, 30, 17, 17, 30, 16 }, ['q' - 32] = { 0, 0, 15, 17, 17, 15, 1 }, ['r' - 32] = { 0, 0, 22, 25, 16, 16, 16 },
+	['s' - 32] = { 0, 0, 14, 16, 14, 1, 30 }, ['t' - 32] = { 8, 8, 28, 8, 8, 9, 6 }, ['u' - 32] = { 0, 0, 17, 17, 17, 19, 13 },
+	['v' - 32] = { 0, 0, 17, 17, 17, 10, 4 }, ['w' - 32] = { 0, 0, 17, 17, 21, 21, 10 }, ['x' - 32] = { 0, 0, 17, 10, 4, 10, 17 },
+	['y' - 32] = { 0, 0, 17, 17, 15, 1, 14 }, ['z' - 32] = { 0, 0, 31, 2, 4, 8, 31 },
+	['{' - 32] = { 2, 4, 4, 8, 4, 4, 2 }, ['|' - 32] = { 4, 4, 4, 4, 4, 4, 4 }, ['}' - 32] = { 8, 4, 4, 2, 4, 4, 8 },
+	['~' - 32] = { 0, 0, 8, 21, 2, 0, 0 },
+};
+
+/* The display, and the picture of the window that is drawn into before it is shown. */
+static uint32_t *fb, *back;
+static void *map;
+static size_t map_len;
+static int W, H, stride, S = 1;
+#define CW (6 * S)	/* a character's width */
+#define LH (10 * S)	/* a line's height */
+
+static int kfd = -1, mfd = -1, mabs, tty_raw, logging;
+static struct input_absinfo abs_x, abs_y;
+static struct termios tty_saved;
+static volatile sig_atomic_t quit;
+static int px, py, pdown, pclick;	/* the pointer, its button, a press since the last look */
+static int dirty = 1;
+
+static double now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+__attribute__((format(printf, 1, 2)))
+static void say(const char *fmt, ...)
+{
+	va_list ap;
+
+	if (!logging)
+		return;
+	printf("kwnn gui: ");
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+	printf("\n");
+	fflush(stdout);
+}
+
+static void rect(int x, int y, int w, int h, uint32_t c)
+{
+	int x1 = x + w > W ? W : x + w, y1 = y + h > H ? H : y + h;
+
+	x = x < 0 ? 0 : x;
+	for (y = y < 0 ? 0 : y; y < y1; y++)
+		for (int i = x; i < x1; i++)
+			back[(size_t)y * W + i] = c;
+}
+
+static void box(int x, int y, int w, int h, uint32_t c)
+{
+	rect(x, y, w, S, c), rect(x, y + h - S, w, S, c), rect(x, y, S, h, c), rect(x + w - S, y, S, h, c);
+}
+
+/* Text at the window's scale, cut off at @max characters; returns the x after it. */
+static int text_n(int x, int y, const char *s, uint32_t c, int max)
+{
+	for (; *s && max-- > 0; s++, x += CW) {
+		const uint8_t *g = font[*s >= 32 && *s < 127 ? *s - 32 : '?' - 32];
+		for (int row = 0; row < 7; row++)
+			for (int col = 0; col < 5; col++)
+				if (g[row] & (16 >> col))
+					rect(x + col * S, y + row * S, S, S, c);
+	}
+	return x;
+}
+
+static int text(int x, int y, const char *s, uint32_t c)
+{
+	return text_n(x, y, s, c, 1 << 20);
+}
+
+__attribute__((format(printf, 4, 5)))
+static int textf(int x, int y, uint32_t c, const char *fmt, ...)
+{
+	char buf[256];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	return text(x, y, buf, c);
+}
+
+/* An RGBA picture into a box, whole, at the largest size that fits (nearest pixels). */
+static void picture(int x, int y, int w, int h, const uint8_t *rgba, int pw, int ph)
+{
+	int dw = w, dh = (int)((int64_t)w * ph / pw);
+
+	if (dh > h)
+		dh = h, dw = (int)((int64_t)h * pw / ph);
+	x += (w - dw) / 2, y += (h - dh) / 2;
+	for (int j = 0; j < dh; j++) {
+		const uint8_t *row = rgba + (size_t)(j * ph / dh) * pw * 4;
+		uint32_t *out = back + (size_t)(y + j) * W + x;
+		for (int i = 0; i < dw; i++) {
+			const uint8_t *p = row + (size_t)(i * pw / dw) * 4;
+			out[i] = (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+		}
+	}
+	box(x - S, y - S, dw + 2 * S, dh + 2 * S, EDGE);
+}
+
+/* Show the window, with the pointer on top. */
+static void show(void)
+{
+	static const char *const arrow[] = { "#.......", "##......", "#o#.....", "#oo#....", "#ooo#...", "#oooo#..", "#ooooo#.", "#oooooo#", "#ooo####", "#o#o#...", "##.#o#..", "...#o#..", "....#..." };
+
+	for (int y = 0; y < H; y++)
+		memcpy(fb + (size_t)y * stride, back + (size_t)y * W, (size_t)W * 4);
+	if (mfd < 0)
+		return;
+	for (int j = 0; j < 13 * S; j++)
+		for (int i = 0; i < 8 * S; i++) {
+			char c = arrow[j / S][i / S];
+			if (c != '.' && px + i < W && py + j < H)
+				fb[(size_t)(py + j) * stride + px + i] = c == '#' ? 0x000000 : 0xffffff;
+		}
+}
+
+/* ---- the display and the input devices, as glimmer has them ---- */
+
+static int open_display(void)
+{
+	struct fb_var_screeninfo var;
+	struct fb_fix_screeninfo fix;
+	int fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
+
+	if (fd < 0) {
+		fprintf(stderr, errno == EBUSY ? "kwnn: /dev/fb0 is busy: another program has the display; quit it first\n"
+			: "kwnn: cannot open /dev/fb0: %s (the window needs a display: the page, or the CLI's --display)\n", strerror(errno));
+		return -1;
+	}
+	if (ioctl(fd, FBIOGET_VSCREENINFO, &var) || ioctl(fd, FBIOGET_FSCREENINFO, &fix) || var.bits_per_pixel != 32 ||
+	    var.red.offset != 16 || var.xres < 320 || var.yres < 200) {
+		fprintf(stderr, "kwnn: /dev/fb0 is not an XRGB8888 display of at least 320x200\n");
+		close(fd);
+		return -1;
+	}
+	map_len = fix.smem_len;
+	map = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	close(fd);
+	if (map == MAP_FAILED) {
+		fprintf(stderr, "kwnn: mmap /dev/fb0: %s\n", strerror(errno));
+		return -1;
+	}
+	fb = map;
+	W = var.xres, H = var.yres, stride = fix.line_length / 4;
+	S = W >= 1600 && H >= 900 ? 3 : W >= 900 && H >= 540 ? 2 : 1;
+	back = malloc((size_t)W * H * 4);
+	return back ? 0 : -1;
+}
+
+static void open_input(void)
+{
+	int rfd = -1;
+
+	for (int i = 0; i < 16; i++) {
+		unsigned long ev[BITS(EV_MAX + 1)] = { 0 }, keys[BITS(KEY_MAX + 1)] = { 0 }, rel[BITS(REL_MAX + 1)] = { 0 }, ab[BITS(ABS_MAX + 1)] = { 0 };
+		char path[32];
+
+		snprintf(path, sizeof(path), "/dev/input/event%d", i);
+		int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		ioctl(fd, EVIOCGBIT(0, sizeof(ev)), ev);
+		ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys);
+		ioctl(fd, EVIOCGBIT(EV_REL, sizeof(rel)), rel);
+		ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(ab)), ab);
+		/* The pointer is the absolute one if there is one (the page then takes no pointer lock). */
+		if (kfd < 0 && TEST(EV_KEY, ev) && TEST(KEY_ESC, keys) && TEST(KEY_SPACE, keys))
+			kfd = fd;
+		else if (mfd < 0 && TEST(EV_ABS, ev) && TEST(ABS_X, ab) && TEST(ABS_Y, ab) && TEST(BTN_LEFT, keys) &&
+			 !ioctl(fd, EVIOCGABS(ABS_X), &abs_x) && !ioctl(fd, EVIOCGABS(ABS_Y), &abs_y))
+			mfd = fd, mabs = 1;
+		else if (rfd < 0 && TEST(EV_REL, ev) && TEST(REL_X, rel))
+			rfd = fd;
+		else
+			close(fd);
+	}
+	if (mfd < 0)
+		mfd = rfd;
+	else if (rfd >= 0)
+		close(rfd);
+	px = W / 2, py = H / 2;
+	/* The keyboard is read as a device: what it types must not reach the shell behind. */
+	struct termios t;
+	if (kfd >= 0 && isatty(0) && !tcgetattr(0, &tty_saved)) {
+		t = tty_saved;
+		t.c_lflag &= ~(ICANON | ECHO);
+		t.c_cc[VMIN] = 0, t.c_cc[VTIME] = 0;
+		tty_raw = !tcsetattr(0, TCSANOW, &t);
+	}
+}
+
+static void cleanup(void)
+{
+	if (map) {
+		memset(map, 0, map_len);
+		munmap(map, map_len);
+		map = NULL;
+	}
+	if (tty_raw) {
+		tcflush(0, TCIFLUSH);
+		tcsetattr(0, TCSANOW, &tty_saved);
+		tty_raw = 0;
+	}
+}
+
+static void on_signal(int sig)
+{
+	quit = 1;
+}
+
+/* Keys pressed since the last call (their codes into @keys); the pointer is updated. */
+static int read_input(unsigned short *keys, int max)
+{
+	struct input_event e[64];
+	int n = 0, moved = 0;
+	ssize_t got;
+
+	while (kfd >= 0 && (got = read(kfd, e, sizeof(e))) > 0)
+		for (size_t i = 0; i < (size_t)got / sizeof(e[0]); i++)
+			if (e[i].type == EV_KEY && e[i].value == 1 && n < max)
+				keys[n++] = e[i].code;
+	while (mfd >= 0 && (got = read(mfd, e, sizeof(e))) > 0)
+		for (size_t i = 0; i < (size_t)got / sizeof(e[0]); i++) {
+			if (e[i].type == EV_ABS && e[i].code == ABS_X && abs_x.maximum > abs_x.minimum)
+				px = (int)((int64_t)(e[i].value - abs_x.minimum) * W / (abs_x.maximum - abs_x.minimum + 1)), moved = 1;
+			else if (e[i].type == EV_ABS && e[i].code == ABS_Y && abs_y.maximum > abs_y.minimum)
+				py = (int)((int64_t)(e[i].value - abs_y.minimum) * H / (abs_y.maximum - abs_y.minimum + 1)), moved = 1;
+			else if (e[i].type == EV_REL && e[i].code == REL_X)
+				px += e[i].value, moved = 1;
+			else if (e[i].type == EV_REL && e[i].code == REL_Y)
+				py += e[i].value, moved = 1;
+			else if (e[i].type == EV_KEY && e[i].code == BTN_LEFT) {
+				pdown = e[i].value != 0;
+				pclick |= e[i].value == 1;
+			}
+		}
+	px = px < 0 ? 0 : px >= W ? W - 1 : px;
+	py = py < 0 ? 0 : py >= H ? H - 1 : py;
+	if (tty_raw) {
+		char junk[64];
+		while (read(0, junk, sizeof(junk)) > 0)
+			;
+	}
+	return moved || pclick ? n | 0x10000 : n;
+}
+
+/* ---- the pages ---- */
+
+enum { BLUR, TESTS, INFO, PAGES };
+static const char *const page_name[PAGES] = { "1 Blur", "2 Test", "3 Info" };
+static int page;
+
+static kwnn *nn;
+static char why[512];	/* why there is no accelerator */
+
+/* The blur page's state. */
+static struct {
+	int w, h, k;		/* the picture, and the kernel's taps of the graph that is built */
+	double sigma;
+	uint8_t *src, *dst, *ref;
+	float *g, *fin, *fout, *tmp;
+	struct blur bl;
+	int built, job, want, drift, frames;
+	double sent, ms, best, build_ms, fps, fps_t0;
+	int fps_n;
+	int cpu, cpu_row, worst;	/* the C blur: 0 not asked, 1 and 2 its passes, 3 done */
+	double cpu_ms;
+	char note[200];
+} B;
+
+static struct {
+	char line[32][160];
+	int result[32];
+	int n, passed, failed, skipped, ran;
+	double ms;
+} T;
+
+static void tests_hook(void *arg, int result, const char *name, const char *detail)
+{
+	if (T.n < 32) {
+		snprintf(T.line[T.n], sizeof(T.line[0]), "%s%s%s", name, *detail ? ": " : "", detail);
+		T.result[T.n++] = result;
+	}
+	if (result > 0)
+		T.passed++;
+	else if (!result)
+		T.failed++;
+	else
+		T.skipped++;
+}
+
+static void run_tests(void)
+{
+	char err[256];
+	/* On a context of their own: they make and break what they like. */
+	kwnn *t = kwnn_open(NULL, err, sizeof(err));
+	double t0 = now_ms();
+
+	memset(&T, 0, sizeof(T));
+	T.ran = 1;
+	if (!t) {
+		snprintf(T.line[T.n], sizeof(T.line[0]), "%s", err);
+		T.result[T.n++] = 0;
+		T.failed = 1;
+	} else {
+		kwnn_run_tests(t, tests_hook, NULL);
+		kwnn_close(t);
+	}
+	T.ms = now_ms() - t0;
+	say("tests passed=%d skipped=%d failed=%d", T.passed, T.skipped, T.failed);
+	dirty = 1;
+}
+
+/* The graph for the current sigma, if it is another kernel than the built one. */
+static void blur_build(void)
+{
+	int k;
+	float *g = gaussian(B.sigma, &k);
+	double t0 = now_ms();
+
+	free(B.g);
+	B.g = g;
+	if (!nn || (B.built && k == B.k))
+		return;
+	if (B.built)
+		kwnn_graph_free(B.bl.graph);
+	B.built = 0;
+	B.k = k;
+	if (blur_graph(nn, &B.bl, B.w, B.h, g, k)) {
+		snprintf(B.note, sizeof(B.note), "%s", kwnn_error(nn));
+		return;
+	}
+	B.built = 1;
+	B.build_ms = now_ms() - t0;
+	B.best = 0;
+	B.note[0] = 0;
+}
+
+/* Send the blur as a job that is not waited for; its event ends it (blur_done()). */
+static void blur_send(void)
+{
+	size_t n = (size_t)B.w * B.h * 4;
+	struct kwnn_io in = { "image", B.src, n }, out = { "blurred", B.dst, n };
+
+	if (!B.bl.bytes_in) {
+		for (size_t i = 0; i < n; i++)
+			B.fin[i] = B.src[i];
+		in.data = B.fin, in.size = n * sizeof(float);
+	}
+	if (!B.bl.bytes_out)
+		out.data = B.fout, out.size = n * sizeof(float);
+	B.sent = now_ms();
+	B.job = kwnn_compute_async(B.bl.graph, &in, 1, &out, 1);
+	if (B.job <= 0) {
+		snprintf(B.note, sizeof(B.note), "%s", kwnn_error(nn));
+		B.job = 0;
+		B.drift = 0;
+	}
+	B.want = 0;
+}
+
+static void blur_done(void)
+{
+	size_t n = (size_t)B.w * B.h * 4;
+	double now = now_ms();
+
+	if (kwnn_wait(nn, B.job, -1)) {
+		snprintf(B.note, sizeof(B.note), "%s", kwnn_error(nn));
+		B.drift = 0;
+	} else {
+		if (!B.bl.bytes_out)
+			for (size_t i = 0; i < n; i++)
+				B.dst[i] = (uint8_t)lrintf(B.fout[i] < 0 ? 0 : B.fout[i] > 255 ? 255 : B.fout[i]);
+		B.ms = now - B.sent;
+		B.best = B.best && B.best < B.ms ? B.best : B.ms;
+		B.frames++;
+		if (++B.fps_n >= 10 || now - B.fps_t0 > 1000) {
+			B.fps = B.fps_n * 1000 / (now - B.fps_t0);
+			B.fps_n = 0, B.fps_t0 = now;
+		}
+		say("blur sigma=%.1f taps=%d ms=%.1f", B.sigma, B.k, B.ms);
+	}
+	B.job = 0;
+	dirty = 1;
+}
+
+/* A step of the blur in C: a few rows, so that the window stays live. */
+static void cpu_step(void)
+{
+	double t0 = now_ms();
+	int rows = B.h / 24 + 1, y1 = B.cpu_row + rows > B.h ? B.h : B.cpu_row + rows;
+
+	blur_cpu_rows(B.src, B.tmp, B.ref, B.w, B.h, B.g, 2 * (int)ceil(3 * B.sigma) + 1, B.cpu - 1, B.cpu_row, y1);
+	B.cpu_ms += now_ms() - t0;
+	B.cpu_row = y1;
+	if (y1 < B.h) {
+		dirty = 1;
+		return;
+	}
+	B.cpu_row = 0;
+	if (++B.cpu == 3) {
+		B.worst = -1;
+		if (!nn || !B.built) {
+			/* No accelerator: the C blur is the picture shown. */
+			memcpy(B.dst, B.ref, (size_t)B.w * B.h * 4);
+		} else {
+			B.worst = 0;
+			for (size_t i = 0; i < (size_t)B.w * B.h * 4; i++) {
+				int d = abs(B.dst[i] - B.ref[i]);
+				B.worst = d > B.worst ? d : B.worst;
+			}
+		}
+		say("cpu ms=%.1f worst=%d", B.cpu_ms, B.worst);
+	}
+	dirty = 1;
+}
+
+static void cpu_start(void)
+{
+	B.cpu = 1, B.cpu_row = 0, B.cpu_ms = 0;
+	B.drift = 0;
+	dirty = 1;
+}
+
+static void set_sigma(double s)
+{
+	s = s < 0.5 ? 0.5 : s > 12 ? 12 : s;
+	if (s == B.sigma)
+		return;
+	B.sigma = s;
+	B.cpu = 0;
+	blur_build();
+	B.want = 1;
+	if (!nn || !B.built)
+		cpu_start();
+	dirty = 1;
+}
+
+/* The slider's box on the blur page (where a press sets sigma). */
+static void slider_box(int *x, int *y, int *w, int *h)
+{
+	*x = 12 * S + 9 * CW, *y = H - 5 * LH - 2 * S, *w = W - 24 * S - 16 * CW, *h = LH;
+}
+
+static void draw_blur(int top)
+{
+	int sx, sy, sw, sh, half = (W - 36 * S) / 2, ph = H - top - 7 * LH - 12 * S, y = H - 4 * LH + 4 * S, x;
+
+	text(12 * S, top, "the picture", DIM);
+	text(24 * S + half, top, nn && B.built ? "its blur, by the accelerator" : "its blur, in C on the guest's CPU", DIM);
+	picture(12 * S, top + LH, half, ph - LH, B.src, B.w, B.h);
+	picture(24 * S + half, top + LH, half, ph - LH, B.dst, B.w, B.h);
+	slider_box(&sx, &sy, &sw, &sh);
+	text(12 * S, sy + S, "sigma", TEXT);
+	rect(sx, sy + sh / 2 - S, sw, 2 * S, EDGE);
+	x = sx + (int)((B.sigma - 0.5) / 11.5 * sw);
+	rect(sx, sy + sh / 2 - S, x - sx, 2 * S, ACCENT);
+	rect(x - 3 * S, sy, 6 * S, sh, ACCENT);
+	textf(sx + sw + CW, sy + S, TEXT, "%4.1f", B.sigma);
+
+	x = textf(12 * S, y, DIM, "%dx%d, %d taps   ", B.w, B.h, 2 * (int)ceil(3 * B.sigma) + 1);
+	if (nn && B.built) {
+		x = textf(x, y, GOOD, "accelerator %.1f ms", B.ms);
+		x = textf(x, y, DIM, " (best %.1f, built in %.0f ms, on %s)", B.best, B.build_ms, *kwnn_graph_devices(B.bl.graph) ? kwnn_graph_devices(B.bl.graph) : "?");
+		if (B.drift)
+			textf(x, y, ACCENT, "   %.1f frames a second", B.fps);
+	} else {
+		text(x, y, "no accelerator: the blur runs in C", WARN);
+	}
+	y += LH;
+	if (B.cpu == 3) {
+		x = textf(12 * S, y, WARN, "guest CPU %.0f ms in C", B.cpu_ms);
+		if (B.worst >= 0 && B.best > 0)
+			textf(x, y, TEXT, ": the accelerator is %.0f times as fast; the pictures differ by at most %d of 255", B.cpu_ms / B.best, B.worst);
+	} else if (B.cpu) {
+		int done = ((B.cpu - 1) * B.h + B.cpu_row) * 100 / (2 * B.h);
+		x = textf(12 * S, y, WARN, "guest CPU: the same blur in C, %d%% ", done);
+		rect(x, y, 20 * CW, 7 * S, EDGE);
+		rect(x, y, 20 * CW * done / 100, 7 * S, WARN);
+	} else {
+		text(12 * S, y, "C: the same blur in C on the guest's CPU, to compare", DIM);
+	}
+	if (*B.note)
+		text_n(12 * S, y + LH, B.note, BAD, (W - 24 * S) / CW);
+	else
+		text(12 * S, y + LH, "Left/Right: sigma   Space: drift   C: compare   1 2 3: pages   Esc: quit", DIM);
+}
+
+static void draw_tests(int top)
+{
+	int y = top, cols = (W - 24 * S) / CW;
+
+	if (!T.ran) {
+		text(12 * S, y, "R runs the tests", DIM);
+		return;
+	}
+	for (int i = 0; i < T.n && y < H - 3 * LH; i++, y += LH) {
+		int r = T.result[i];
+		text(12 * S, y, r > 0 ? "ok" : r ? "skip" : "FAIL", r > 0 ? GOOD : r ? DIM : BAD);
+		text_n(12 * S + 5 * CW, y, T.line[i], r ? TEXT : BAD, cols - 5);
+	}
+	textf(12 * S, H - 2 * LH, T.failed ? BAD : GOOD, "%d passed, %d skipped, %d failed in %.0f ms.   R: again", T.passed, T.skipped, T.failed, T.ms);
+}
+
+static void draw_info(int top)
+{
+	char buf[1024];
+	const char *const *ops;
+	unsigned n, rows, colw = 0;
+	int y = top, x;
+
+	if (!nn) {
+		text(12 * S, y, "There is no accelerator in this guest:", WARN);
+		text_n(12 * S, y + LH, why, TEXT, (W - 24 * S) / CW);
+		text(12 * S, y + 3 * LH, "The device (/dev/accel/accel0) is there only while the browser can make a WebNN context.", DIM);
+		return;
+	}
+	n = kwnn_operations(nn, &ops);
+	x = text(12 * S, y, "device      ", DIM), text(x, y, kwnn_path(nn), TEXT), y += LH;
+	x = text(12 * S, y, "host        ", DIM), text_n(x, y, kwnn_description(nn), TEXT, (W - 24 * S) / CW - 12), y += LH;
+	if (kwnn_limit(nn, "input.dataTypes", buf, sizeof(buf))) {
+		x = text(12 * S, y, "data types  ", DIM);
+		for (char *t = strtok(buf, "[]\",\n "); t; t = strtok(NULL, "[]\",\n "))
+			x = textf(x, y, TEXT, "%s %u  ", t, kwnn_type_bits(nn, t));
+		y += LH;
+	}
+	if (kwnn_limit(nn, "preferredInputLayout", buf, sizeof(buf)))
+		x = text(12 * S, y, "layout      ", DIM), textf(x, y, TEXT, "%s preferred", buf), y += LH;
+	textf(12 * S, y + LH / 2, DIM, "%u operations, each called by its name:", n);
+	y += 2 * LH;
+	for (unsigned i = 0; i < n; i++)
+		colw = strlen(ops[i]) > colw ? strlen(ops[i]) : colw;
+	rows = (H - y - LH) / LH;
+	for (unsigned i = 0; i < n && rows; i++) {
+		x = 12 * S + (int)(i / rows) * (int)(colw + 2) * CW;
+		if (x + (int)colw * CW < W)
+			text(x, y + (int)(i % rows) * LH, ops[i], TEXT);
+	}
+}
+
+static void draw(void)
+{
+	int x = 12 * S, top = 3 * LH + 8 * S;
+
+	rect(0, 0, W, H, BG);
+	rect(0, 0, W, LH + 8 * S, PANEL);
+	x = text(x, 5 * S, "kwnn", ACCENT);
+	if (nn)
+		text_n(x + CW, 5 * S, kwnn_description(nn), TEXT, (W - x) / CW - 2);
+	else
+		text(x + CW, 5 * S, "no accelerator (the host has no WebNN, or it is off)", WARN);
+	for (int i = 0, tx = 12 * S; i < PAGES; i++, tx += 9 * CW) {
+		rect(tx - 4 * S, LH + 12 * S, 8 * CW, LH + 4 * S, i == page ? EDGE : PANEL);
+		text(tx, LH + 15 * S, page_name[i], i == page ? TEXT : DIM);
+	}
+	if (page == BLUR)
+		draw_blur(top);
+	else if (page == TESTS)
+		draw_tests(top);
+	else
+		draw_info(top);
+	show();
+	dirty = 0;
+}
+
+static void set_page(int p)
+{
+	if (p == page)
+		return;
+	page = p;
+	B.drift = 0;
+	say("page %s", page_name[p] + 2);
+	if (p == TESTS && !T.ran && nn) {
+		draw();
+		run_tests();
+	}
+	dirty = 1;
+}
+
+/* Let the picture drift: its columns one step to the left, the first to the end. */
+static void drift(void)
+{
+	int step = 4 * 4;
+
+	for (int y = 0; y < B.h; y++) {
+		uint8_t *row = B.src + (size_t)y * B.w * 4, keep[16];
+		memcpy(keep, row, step);
+		memmove(row, row + step, (size_t)B.w * 4 - step);
+		memcpy(row + (size_t)B.w * 4 - step, keep, step);
+	}
+}
+
+int main(int argc, char **argv)
+{
+	const char *file = NULL;
+	int w = 0, h = 0;
+	uint8_t *pic = NULL;
+
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--log"))
+			logging = 1;
+		else if (!strcmp(argv[i], "--size") && i + 1 < argc && sscanf(argv[i + 1], "%dx%d", &w, &h) == 2)
+			i++;
+		else if (argv[i][0] != '-' && !file)
+			file = argv[i];
+		else {
+			fprintf(stderr, "usage: kwnn gui [--log] [--size WxH] [PICTURE.ppm]\n");
+			return 2;
+		}
+	}
+	if (file && !(pic = read_ppm(file, &w, &h)))
+		return 1;
+	if (open_display())
+		return 1;
+	if (!pic) {
+		if (w < 32 || h < 32 || (long long)w * h > 4 << 20) {
+			/* What the blur page shows of it, at most 640x400. */
+			w = (W - 36 * S) / 2, h = H - 12 * LH;
+			if (w > 640)
+				h = h * 640 / w, w = 640;
+			if (h > 400)
+				w = w * 400 / h, h = 400;
+			w &= ~3, h &= ~3;
+		}
+		pic = test_picture(w, h);
+	}
+	signal(SIGINT, on_signal), signal(SIGTERM, on_signal), signal(SIGHUP, on_signal);
+	open_input();
+	nn = kwnn_open(NULL, why, sizeof(why));
+	B.w = w, B.h = h;
+	size_t n = (size_t)w * h * 4;
+	/* The picture and its blur in the device's memory, where the browser reads and writes them in place. */
+	B.src = nn ? kwnn_alloc(nn, n) : NULL;
+	B.dst = nn ? kwnn_alloc(nn, n) : NULL;
+	if (!B.src || !B.dst)
+		B.src = malloc(n), B.dst = malloc(n);
+	B.ref = malloc(n), B.tmp = malloc(n * sizeof(float)), B.fin = malloc(n * sizeof(float)), B.fout = malloc(n * sizeof(float));
+	if (!B.src || !B.dst || !B.ref || !B.tmp || !B.fin || !B.fout) {
+		cleanup();
+		fprintf(stderr, "kwnn: out of memory\n");
+		return 1;
+	}
+	memcpy(B.src, pic, n);
+	memcpy(B.dst, pic, n);
+	free(pic);
+	say("ready %dx%d picture %dx%d scale %d %s", W, H, w, h, S, nn ? kwnn_description(nn) : why);
+	set_sigma(4);
+
+	while (!quit) {
+		struct pollfd fds[3] = { { .fd = kfd, .events = POLLIN }, { .fd = mfd, .events = POLLIN }, { .fd = nn ? kwnn_fd(nn) : -1, .events = POLLIN } };
+		unsigned short keys[16];
+		int busy = (B.cpu == 1 || B.cpu == 2) || (page == BLUR && !B.job && nn && B.built && (B.want || B.drift)), nk;
+
+		if (dirty)
+			draw();
+		poll(fds, 3, busy ? 0 : 250);
+		nk = read_input(keys, 16);
+		if (nk & 0x10000)
+			dirty = 1;
+		for (int i = 0; i < (nk & 0xffff); i++) {
+			switch (keys[i]) {
+			case KEY_ESC: case KEY_Q: quit = 1; break;
+			case KEY_1: set_page(BLUR); break;
+			case KEY_2: set_page(TESTS); break;
+			case KEY_3: set_page(INFO); break;
+			case KEY_TAB: set_page((page + 1) % PAGES); break;
+			case KEY_LEFT: if (page == BLUR) set_sigma(B.sigma - 0.5); break;
+			case KEY_RIGHT: if (page == BLUR) set_sigma(B.sigma + 0.5); break;
+			case KEY_SPACE: if (page == BLUR && nn && B.built) B.drift = !B.drift, B.cpu = 0, B.fps_t0 = now_ms(), B.fps_n = 0, dirty = 1; break;
+			case KEY_C: if (page == BLUR && B.cpu != 1 && B.cpu != 2) cpu_start(); break;
+			case KEY_R: if (page == TESTS && nn) run_tests(); break;
+			}
+		}
+		if (pclick) {
+			pclick = 0;
+			if (py >= LH + 12 * S && py < 2 * LH + 16 * S)
+				for (int i = 0; i < PAGES; i++)
+					if (px >= 8 * S + i * 9 * CW && px < 8 * S + i * 9 * CW + 8 * CW)
+						set_page(i);
+		}
+		if (pdown && page == BLUR) {
+			int sx, sy, sw, sh;
+			slider_box(&sx, &sy, &sw, &sh);
+			if (py >= sy - LH && py < sy + sh + LH && px >= sx - CW && px < sx + sw + CW)
+				set_sigma(round((0.5 + (double)(px - sx) / sw * 11.5) * 2) / 2);
+		}
+		if (B.job && (fds[2].revents & POLLIN) && kwnn_done(nn) > 0)
+			blur_done();
+		if (page == BLUR && nn && B.built && !B.job && (B.want || B.drift)) {
+			if (B.drift)
+				drift();
+			blur_send();
+		}
+		if (B.cpu == 1 || B.cpu == 2)
+			cpu_step();
+	}
+	say("quit after %d blurs", B.frames);
+	if (nn && B.job)
+		kwnn_wait(nn, B.job, 2000);
+	cleanup();
+	if (nn)
+		kwnn_close(nn);
+	return 0;
+}
