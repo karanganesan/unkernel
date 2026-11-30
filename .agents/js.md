@@ -510,7 +510,7 @@ parts that are easy to get wrong.
 ## Worker mode (`createKernel({ worker: true })`)
 
 - Works on Node and in browsers, with disks, network, display, evdev,
-  sound, the camera, vsock, shm, serial ports and USB. Owner side `js/core/worker-host.ts`
+  sound, the camera, vsock, shm, serial ports, USB and the neural network accelerator. Owner side `js/core/worker-host.ts`
   (`WorkerKernel`), worker side `js/core/worker-serve.ts` (`serveKernel()`,
   which calls `createKernelOn()`, so defaults, progress and errors match
   inline mode), messages `js/core/worker-protocol.ts`; all universal, no
@@ -1824,6 +1824,44 @@ parts that are easy to get wrong.
   imports on a memory of their own against the fake, inline and across a
   MessageChannel; in `pnpm test`), and `pnpm test:usb`, which adds the
   kernel end to end (`test/usb.test.ts` with `test/usb/usbtest.c`).
+
+## Neural networks (`js/core/nn.ts`, `nn-fake.ts`; nn.md)
+
+- The host side of kwnn (a compute accelerator on WebNN; nn.md has the
+  design, kernel/devices.md the driver), described at the top of nn.ts.
+  `nn: true` or `{ ml, builder, fake, contextOptions, maxBytes, describe,
+  log }`; without it `wasm_driver_nn_init` answers -ENODEV. `NnDevice`
+  (`Kernel.nn`) is the kernel's end: the imports (none suspends), IRQ 15,
+  the jobs between submit and reap, and the only code that touches guest
+  memory. `NnHost` (`vm.nn`) is WebNN's end and the API (`Nn`: `status`,
+  `ready`, `stats`, `contexts`).
+- No operation, data type or option of WebNN is named in the SDK: an
+  operation is a method of the context's builder called by the name the
+  guest sent, and the limits go to the guest as the browser gave them. A
+  browser's new operation needs no change here.
+- Both ends run on the kernel's thread in every mode (in worker mode the
+  worker, whose own `navigator.ml` it is; `nn.ml` and `nn.builder` cannot
+  cross and are refused): a job costs no hop. The owner's `vm.nn` is an
+  `NnRemote`, which hears the state ("nn" messages) and the counters
+  (with the stats).
+- The device follows the browser: `probe()` (one context made and
+  destroyed) runs once the kernel exists, not awaited by the boot, and
+  again after a context is lost; `NnDevice.attach()` and `detach()` tell
+  the kernel, which registers or unplugs its device. `NnDevice.without`
+  is why this kernel can have none (no driver, or a snapshot saved
+  without the option): the probe then asks the browser nothing.
+- A buffer of one segment is a `Uint8Array` view on the guest's memory
+  for WebNN to read or to fill (`readTensor()`'s `outputData`); the host
+  completes a job only when nothing writes for it any more, also after
+  its file was closed (`abort()`), since the kernel frees the memory
+  when it has reaped the job.
+- `FakeMl` (`nn-fake.ts`, `nn: { fake: true }`, the CLI's `--nn`): 47
+  operations in JavaScript with WebNN's shapes and errors, for tests and
+  for Node, which has no WebNN; made on the kernel's thread, so it works
+  in worker mode. It computes at `dispatch()`, one thing at a time;
+  `readMsPerMegabyte` makes a read take time by its size, each read by
+  itself, which is a host that computes graphs beside each other as far
+  as a guest program can tell. `pnpm test:nn` (testing.md).
 
 ## virtio and virtio-gpu (`js/core/virtio.ts`, `virtio-gpu.ts`)
 

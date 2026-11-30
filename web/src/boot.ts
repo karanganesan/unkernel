@@ -30,7 +30,7 @@ import { WTerm } from "@wterm/dom";
 import { prefetchApkIndexes } from "./apk.ts";
 import { autoHide } from "./autohide.ts";
 import { AUTO_SUSPEND_HOLD_MS, AutoSuspend, AutoSuspendSkip, LEAVE_OFFER_MS, LEAVE_STAYED_MS, Pause, SuspendSaveError, allowLeave, autoSuspendLabel, pageLeaving, quietStart, resumeAskedFor, resumeChoice, resumedNote, sessionRoom, wantLeavePrompt, type SuspendFacts } from "./autosuspend.ts";
-import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, REPO, UP_ONCE_KEY, dataSizeCap, vkAdapterBlocker } from "./config.ts";
+import { CPUS_ONCE_KEY, GL_DISTROS, INLINE_ONCE_KEY, NN_NONE, REPO, UP_ONCE_KEY, dataSizeCap, vkAdapterBlocker } from "./config.ts";
 import { OTHER_TAB, attachDataDisk, dataStores, detachDataDisk, diskLockFreed, downloadKwsparse, exportDataDisk, importDataDisk, resetDataDisk, resetOpfsDataDisk, runDataJob, storageState, acquireDiskLock, type DataAttach, type DiskLock } from "./data.ts";
 import { createDisplayUi } from "./display.ts";
 import { isPageChrome, ownsKeys } from "./focus.ts";
@@ -1529,6 +1529,52 @@ export function start(): void {
 	}
 
 	/**
+	 * The neural network accelerator (on by default; ?nn=0): the Environment
+	 * tab's "Neural networks" row. The guest has /dev/accel/accel0 only while
+	 * this browser can make a WebNN context, which the SDK tries once the
+	 * kernel exists (vm.nn.ready; the boot does not wait for it): the row says
+	 * what the browser gave, or why the guest has no such device, as a note
+	 * and not a failure (a machine without an NPU is a whole machine). Then
+	 * the contexts open and what they did (vm.nn.stats), every 2 s while that
+	 * changes; a context the browser drops takes the device away until
+	 * another can be made, which the row follows (vm.nn.status).
+	 */
+	function showNn(vm: KernelHandle) {
+		if (!cfg.nn) return;
+		const nn = vm.nn;
+		if (!nn) {
+			ui.check("nn", "Neural networks", "fail", "unavailable", "the SDK started no accelerator (the Kernel log says why)");
+			return;
+		}
+		const how = "try: kwbox nn info, kwbox nn test, the launcher's Neural networks (kwbox nn gui), or import kwnn in Python";
+		let shown = "", reported = false;
+		const show = () => {
+			const s = nn.status, st = nn.stats;
+			const dropped = st.losses ? `; the browser dropped a context ${st.losses === 1 ? "once" : `${st.losses} times`}` : "";
+			const now = `${plural(st.contexts, "context")} open now, ${st.opened} so far; ${plural(st.graphs, "graph")} built, ${plural(st.dispatches, "computation")}${st.failed ? `, ${plural(st.failed, "job")} failed` : ""}${dropped}`;
+			const key = `${s.state} ${s.description} ${s.why} ${now}`;
+			if (key === shown) return;
+			shown = key;
+			if (s.state === "attached") {
+				const what = s.description ?? "WebNN";
+				if (!reported) {
+					reported = true;
+					console.log(`[unkernel] neural networks: ${what}: the guest has /dev/accel/accel0`);
+				}
+				ui.check("nn", "Neural networks", "pass", what, `the guest has /dev/accel/accel0 (kwnn), which is this browser's WebNN: ${what}${s.probeMs === null ? "" : `; a context was made in ${fmtS(s.probeMs)}`}. ${now}. ${how}.`);
+			} else if (s.state === "absent") {
+				const why = s.why ?? "no WebNN context can be made";
+				const hint = /navigator\.ml/.test(why) ? " WebNN is in Chromium behind chrome://flags/#web-machine-learning-neural-network (2026-11); other browsers do not have it." : "";
+				ui.check("nn", "Neural networks", "info", NN_NONE, `the guest has no /dev/accel device: ${why}.${hint} Programs run on the guest's CPU, as on a machine without an NPU${st.opened ? `. ${now}` : ""}.`);
+			} else
+				ui.check("nn", "Neural networks", "info", "asking the browser", "making a WebNN context, to see whether this browser can; the guest gets /dev/accel/accel0 if it can");
+		};
+		show();
+		const timer = setInterval(() => (ended() ? clearInterval(timer) : show()), 2000);
+		nn.ready.then(show, show);
+	}
+
+	/**
 	 * Guest Vulkan (on by default on Debian where WebGPU is; ?vk=0): the
 	 * Environment tab's "Guest Vulkan" row. The renderer loads on the guest's
 	 * first Vulkan instance (vm.vk.status, vm.vk.loaded), so until then the
@@ -1965,6 +2011,9 @@ export function start(): void {
 			// Guest Vulkan on this thread's WebGPU (Debian, on by default; showVk()): nothing loads
 			// before the guest's first Vulkan instance, and nothing of it is in a snapshot.
 			vk: cfg.vk,
+			// The neural network accelerator on the kernel thread's WebNN (showNn()): a device in the
+			// guest only where a context can be made; nothing of it is in a snapshot.
+			nn: cfg.nn,
 			// Guest VA-API on this thread's WebCodecs (Debian, on by default, ?va=0: off): nothing is
 			// asked of WebCodecs before the guest's first VA-API connection, nothing is in a snapshot.
 			va: cfg.va,
@@ -2133,6 +2182,7 @@ export function start(): void {
 		showJit();
 		showGl(vm);
 		showVk(vm);
+		showNn(vm);
 
 		// Not fatal, but worth flagging: the kernel started and printed nothing.
 		const bootTime = inst ? inst.kernel.bootTime : performance.now();

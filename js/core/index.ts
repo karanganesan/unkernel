@@ -88,6 +88,10 @@ export { IRQ_USB, USB_DEFAULT_PORTS, USB_MAX_PORTS, USB_PROTECTED_CLASSES, UsbDe
 export type { Usb, UsbAttachOptions, UsbBackend, UsbBackendInfo, UsbConfigInfo, UsbControlSetup, UsbDeviceKey, UsbDeviceStats, UsbEndpointInfo, UsbInResult, UsbIsoInResult, UsbIsoOutResult, UsbOption, UsbOutResult, UsbPhase, UsbPortState, UsbSnapshot, UsbSpeed, UsbStats, UsbTransferStatus } from "./usb.ts";
 export { FakeUsbBackend } from "./usb-fake.ts";
 export type { FakeUsbCall, FakeUsbOptions } from "./usb-fake.ts";
+export { IRQ_NN, NN_STREAM_VERSION, NnDevice, NnHost, NnRemote } from "./nn.ts";
+export type { MlBuilderCtor, MlBuilderLike, MlContextLike, MlGraphLike, MlLike, MlOperandLike, MlTensorLike, Nn, NnContextInfo, NnDeviceStats, NnOption, NnOptions, NnSnapshot, NnSpec, NnState, NnStats, NnStatus } from "./nn.ts";
+export { FakeContext, FakeGraphBuilder, FakeMl, fakeNn } from "./nn-fake.ts";
+export type { FakeMlOptions } from "./nn-fake.ts";
 export { WorkerKernel } from "./worker-host.ts";
 export type { WorkerKernelOptions } from "./worker-host.ts";
 export { sharedMemoryAvailable } from "./worker-shared.ts";

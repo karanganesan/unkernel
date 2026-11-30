@@ -182,7 +182,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/futex.h            |   70 ++
  arch/wasm/include/asm/hwcap.h            |   25 +
  arch/wasm/include/asm/io.h               |   23 +
- arch/wasm/include/asm/irq.h              |   59 ++
+ arch/wasm/include/asm/irq.h              |   60 ++
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
  arch/wasm/include/asm/kw_emu.h           |  246 +++++
@@ -213,7 +213,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/unistd.h           |   13 +
  arch/wasm/include/asm/vmalloc.h          |    6 +
  arch/wasm/include/asm/wasi.h             |  143 +++
- arch/wasm/include/asm/wasm.h             |  132 +++
+ arch/wasm/include/asm/wasm.h             |  152 +++
  arch/wasm/include/uapi/asm/Kbuild        |    2 +
  arch/wasm/include/uapi/asm/auxvec.h      |   26 +
  arch/wasm/include/uapi/asm/bitsperlong.h |   14 +
@@ -237,7 +237,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/cpu.c                   |  196 ++++
  arch/wasm/kernel/entry.S                 |  174 ++++
  arch/wasm/kernel/head.S                  |   45 +
- arch/wasm/kernel/irq.c                   |  307 ++++++
+ arch/wasm/kernel/irq.c                   |  334 +++++++
  arch/wasm/kernel/irqflags.c              |   10 +
  arch/wasm/kernel/kwemu_stub.c            |   51 +
  arch/wasm/kernel/park.c                  | 1158 ++++++++++++++++++++++
@@ -253,7 +253,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/kernel/sys.c                   |   27 +
  arch/wasm/kernel/syscall_table.c         |   24 +
  arch/wasm/kernel/time.c                  |  124 +++
- arch/wasm/kernel/traps.c                 |  258 +++++
+ arch/wasm/kernel/traps.c                 |  289 ++++++
  arch/wasm/kernel/vmlinux.lds.S           |  106 ++
  arch/wasm/kernel/wait.c                  |  268 +++++
  arch/wasm/kernel/wasi.c                  |  382 +++++++
@@ -269,7 +269,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  174 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10441 insertions(+)
+ 106 files changed, 10520 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -1286,7 +1286,7 @@ diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/irq.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,60 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_IRQ_H
@@ -1309,6 +1309,7 @@ new file mode 100644
 +#define WASM_IRQ_SERIAL			12	/* host: a kwserial port has events (data, room, signals, errors) */
 +#define WASM_IRQ_USB			13	/* host: kwusb transfers completed, or a port changed */
 +#define WASM_IRQ_BT			14	/* host: kwbt packets received, room to send, or a controller attached or detached */
++#define WASM_IRQ_NN			15	/* host: kwnn jobs done, or the accelerator attached or detached */
 +
 +/*
 + * SMP: inter-processor interrupts are bits of the target CPU's pending word
@@ -3705,7 +3706,7 @@ diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/wasm.h
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,152 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _ASM_WASM_WASM_H
@@ -3750,6 +3751,26 @@ new file mode 100644
 +void wasm_idle(long long timeout_ns);
 +/* (JSPI) Let the host event loop run (input, timers) and come back. */
 +void wasm_yield(void);
++
++/*
++ * For a driver whose host works on something that only the host's event
++ * loop ends (a promise the host waits for, as kwnn's jobs): between
++ * begin and end the CPU that serves the devices yields to the host sooner
++ * than every 20 ms while user code runs (traps.c), so that a busy guest
++ * does not hold the result up. Calls must pair; any context.
++ */
++void kw_host_work_begin(void);
++void kw_host_work_end(void);
++/*
++ * (JSPI) For a task that waits for such work on the CPU that serves the
++ * devices: wait in the host until an interrupt is pending or the timer is
++ * due, @timeout_ns at most, and take what is pending, without a switch to
++ * the idle task and back. False, with nothing done, where the CPU has
++ * something else to run or this is no place to wait: the caller sleeps.
++ * Process context, interrupts on; the caller checks its condition and
++ * signal_pending() after each call.
++ */
++bool kw_host_wait(long long timeout_ns);
 +/* Console (fds 1 and 0). wasm_console_read() never blocks. */
 +ssize_t wasm_console_write(const u8 *buf, size_t count);
 +ssize_t wasm_console_read(u8 *buf, size_t count);
@@ -5601,7 +5622,7 @@ diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/irq.c
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,334 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Interrupts. There is no asynchronous delivery: pending "interrupts" (the
@@ -5619,6 +5640,7 @@ new file mode 100644
 +#include <linux/hardirq.h>
 +#include <linux/interrupt.h>
 +#include <linux/sched.h>
++#include <linux/sched/stat.h>
 +#include <linux/atomic.h>
 +#include <linux/export.h>
 +#include <asm/irq.h>
@@ -5818,6 +5840,32 @@ new file mode 100644
 +	if (kw_irq_due())
 +		kw_resched_take_irqs();
 +}
++
++/*
++ * A task's wait for its driver's host, in place (asm/wasm.h): what the idle
++ * loop would do once the task slept, without the two task switches. Only
++ * while this task is all the CPU has to run: an interrupt that wakes
++ * another (the tick's too) makes the next call refuse.
++ */
++bool kw_host_wait(long long timeout_ns)
++{
++	long long timer;
++
++	if (irqs_disabled() || in_interrupt() || raw_smp_processor_id() ||
++	    need_resched() || !single_task_running() ||
++	    unlikely(READ_ONCE(kw_park_final)))
++		return false;
++	if (!kw_irq_due()) {
++		timer = wasm_timer_timeout();
++		if (timer >= 0 && timer < timeout_ns)
++			timeout_ns = timer;
++		if (timeout_ns > 0)
++			wasm_idle(timeout_ns);
++	}
++	kw_resched_take_irqs();
++	return true;
++}
++EXPORT_SYMBOL_GPL(kw_host_wait);
 +
 +/* Called with interrupts disabled; the generic idle loop re-enables them. */
 +void arch_cpu_idle(void)
@@ -9157,7 +9205,7 @@ diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/kernel/traps.c
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,289 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * User mode: the "return to user" path of every user task is a loop around
@@ -9196,6 +9244,8 @@ new file mode 100644
 +#define KW_ENTRY_COST	1000ULL
 +/* Let the host event loop breathe at least this often while user code runs. */
 +#define KW_YIELD_NS	(20 * NSEC_PER_MSEC)
++/* And not sooner than this while a driver's host has work out (below). */
++#define KW_YIELD_WORK_NS	(250 * NSEC_PER_USEC)
 +
 +#ifdef CONFIG_SMP
 +static DEFINE_PER_CPU(u64, last_yield_ns_pcpu);
@@ -9205,6 +9255,35 @@ new file mode 100644
 +#endif
 +
 +int show_unhandled_signals = 1;
++
++/* Work of drivers' hosts that only the host's event loop ends (asm/wasm.h). */
++static atomic_t kw_host_work;
++static u64 kw_host_work_since;
++
++void kw_host_work_begin(void)
++{
++	WRITE_ONCE(kw_host_work_since, wasm_cpu_clock_get_monotonic());
++	atomic_inc(&kw_host_work);
++}
++
++void kw_host_work_end(void)
++{
++	atomic_dec(&kw_host_work);
++}
++
++/*
++ * How long user code may run before the host's event loop gets a turn.
++ * While a driver's host has work out whose end only that loop brings (a
++ * promise), it gets one after an eighth of the time since such work last
++ * began: a short job is not held up by a busy guest, and a long one does
++ * not make the CPU yield all the time. Only CPU 0's host serves devices.
++ */
++static u64 kw_yield_period(u64 now)
++{
++	if (!atomic_read(&kw_host_work) || raw_smp_processor_id())
++		return KW_YIELD_NS;
++	return clamp_t(u64, (now - READ_ONCE(kw_host_work_since)) >> 3, KW_YIELD_WORK_NS, KW_YIELD_NS);
++}
 +
 +asmlinkage long sys_ni_syscall(void);
 +
@@ -9274,7 +9353,7 @@ new file mode 100644
 +static void do_user_interrupt(struct pt_regs *regs)
 +{
 +	u64 now = wasm_cpu_clock_get_monotonic();
-+	bool yield = now - last_yield_ns >= KW_YIELD_NS;
++	bool yield = now - last_yield_ns >= kw_yield_period(now);
 +
 +	/*
 +	 * SMP: every CPU yields to its own host. CPU 0's serves the devices;

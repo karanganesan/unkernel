@@ -116,18 +116,45 @@ mkdir -p "$layer"/{data,etc/profile.d,usr/bin,usr/sbin,usr/lib/kw}
 # vtest clients to the host's renderer over kwvsock. binfmt_misc cannot
 # pass a TOOL, so kwwasi has a link of its own (relative: the layer is at
 # / in a distro's root).
-tools=(kwvsock kwshm kwtty kw9p kwwasi kwcmd kwhotplug)
+tools=(kwvsock kwshm kwtty kw9p kwwasi kwcmd kwhotplug kwnn)
 obj="$out/kwbox-obj"
 objs=()
 rm -rf "$obj"
 mkdir -p "$obj"
 for t in "${tools[@]}"; do
-	"${cc_guest[@]}" -c "-Dmain=${t}_main" -o "$obj/$t.o" "$guest/src/$t.c"
+	"${cc_guest[@]}" -c "-Dmain=${t}_main" -DKWNN_GUI -o "$obj/$t.o" "$guest/src/$t.c"
 	objs+=("$obj/$t.o")
 done
 "${cc_guest[@]}" -c -DVTEST_BRIDGE_STREAM_ONLY -Dmain=vtest_bridge_main -o "$obj/vtest-bridge.o" "$root/gl/bridge/vtest-bridge.c"
-"${cc_guest[@]}" -o "$layer/usr/bin/kwbox" "$guest/src/kwbox.c" "${objs[@]}" "$obj/vtest-bridge.o"
+# kwnn's library (nn/lib, .agents/nn.md), which kwbox nn is built on, and
+# its window (kwbox nn gui: kwnn.c calls it, built with -DKWNN_GUI).
+"${cc_guest[@]}" -c -o "$obj/libkwnn.o" "$root/nn/lib/kwnn.c"
+"${cc_guest[@]}" -c -Dmain=kwnn_gui_main -o "$obj/kwnn-gui.o" "$guest/src/kwnn-gui.c"
+"${cc_guest[@]}" -o "$layer/usr/bin/kwbox" "$guest/src/kwbox.c" "${objs[@]}" "$obj/vtest-bridge.o" "$obj/libkwnn.o" "$obj/kwnn-gui.o"
 rm -rf "$obj"
+# kwnn's Python binding (nn/py: WebNN by its own names, over the device's
+# ioctls), where the layer's profile puts it on PYTHONPATH and where
+# Debian's Python looks by itself.
+install -D -m 644 "$root/nn/py/kwnn.py" "$layer/usr/lib/kw/python/kwnn.py"
+mkdir -p "$layer/usr/lib/python3/dist-packages"
+ln -s /usr/lib/kw/python/kwnn.py "$layer/usr/lib/python3/dist-packages/kwnn.py"
+# kwnn's library for other programs: libkwnn.so.1 for each libc, with the
+# header, the device's uAPI header and pkg-config's file (rootfs/) where a
+# distro's compiler and pkg-config look, so that `cc app.c $(pkg-config
+# --cflags --libs kwnn)` builds against it in the guest. glibc's is in
+# Debian's library directory; musl's is outside what a glibc's ldconfig
+# reads, and its kwnn.pc names it to the program (an rpath).
+kwnn_lib() {   # kwnn_lib TARGET DIR
+	mkdir -p "$layer/$2"
+	"$zig" cc -target "$1" -mcpu=generic -O2 -s "-ffile-prefix-map=$root/=" -fPIC -shared -Wl,-soname,libkwnn.so.1 \
+		"-Wl,--version-script=$root/nn/lib/kwnn.map" -o "$layer/$2/libkwnn.so.1" "$root/nn/lib/kwnn.c" -lpthread
+	chmod 755 "$layer/$2/libkwnn.so.1"
+	ln -s libkwnn.so.1 "$layer/$2/libkwnn.so"
+}
+kwnn_lib aarch64-linux-gnu.2.28 usr/lib/aarch64-linux-gnu
+kwnn_lib aarch64-linux-musl usr/lib/kw/musl
+install -D -m 644 "$root/nn/lib/kwnn.h" "$layer/usr/include/kwnn.h"
+install -D -m 644 "$root/nn/lib/kwnn_accel.h" "$layer/usr/include/drm/kwnn_accel.h"
 ln -s /kw/layer/usr/bin/kwbox "$stage/usr/bin/kwbox"   # for the base shell
 ln -s ../../bin/kwbox "$layer/usr/lib/kw/kwwasi"
 install_tree "$src/rootfs" "$layer"

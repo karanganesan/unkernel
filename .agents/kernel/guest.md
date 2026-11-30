@@ -44,15 +44,16 @@ rdinit=/init`, the data disk template, the SMP patch) and copies that to
 ## The kw layer (`guest/base/rootfs/`)
 
 The top lower layer of every distro's root (`/kw/layer` in the base, so
-RAM-resident: keep it small). Everything in it is `kw-*`, `kw_*` or under
-`/usr/lib/kw/`, so it never shadows a distro's file, except the VA driver's
+RAM-resident: keep it small). Everything in it is `kw-*`, `kw_*`, kwnn's
+(`kwnn.*`, `libkwnn.*`, `drm/kwnn_accel.h`) or under `/usr/lib/kw/`, so it
+never shadows a distro's file, except the VA driver's
 `virtio_gpu_drv_video.so` link (below); its scripts run the
 base's busybox (`#!/run/kw-lower/bin/busybox sh`) and only gain features,
 with one floor: an image from before kwbox does not boot on a base with it
 (Guest tools, below).
 
 - `/usr/bin/kwbox`: the guest tools kwtty, kw9p, kwvsock, kwshm, kwwasi,
-  kwcmd and vtest-bridge as one program, `kwbox TOOL ARGS` (Guest tools,
+  kwcmd, kwhotplug, kwnn and vtest-bridge as one program, `kwbox TOOL ARGS` (Guest tools,
   below), with `/usr/lib/kw/kwwasi` (binfmt_misc's interpreter, a link to
   it). The image must not carry them:
   kwtty's protocol belongs to the SDK shipped with the kernel. `glimmer` is not in the layer: every distro
@@ -67,6 +68,20 @@ with one floor: an image from before kwbox does not boot on a base with it
   option); the manifest is in the loader's default search path, so
   Debian's `libvulkan1` finds it with no environment variables. Alpine's
   musl loader cannot load it. `KW_VK=0` builds the base without it.
+- kwnn's files, for the neural network accelerator (`/dev/accel/accel0`,
+  nn.md), whose command stream belongs to the SDK's `nn` option: `kwbox
+  nn`; the Python module `/usr/lib/kw/python/kwnn.py`, linked into
+  `/usr/lib/python3/dist-packages` and put on `PYTHONPATH` by
+  `/etc/profile.d/kw-nn.sh`; and for C the library with its headers
+  (`/usr/include/kwnn.h`, `/usr/include/drm/kwnn_accel.h`) and
+  `kwnn.pc`, once for each libc (`guest/base/build.sh` `kwnn_lib`, zig
+  cc): glibc's `/usr/lib/aarch64-linux-gnu/libkwnn.so.1` with
+  `pkgconfig/kwnn.pc` there, which Debian's loader, linker and
+  pkg-config find by themselves; musl's `/usr/lib/kw/musl/libkwnn.so.1`
+  with `/usr/lib/pkgconfig/kwnn.pc`, which gives the program a run path
+  (a musl library in `/usr/lib` would get into a glibc's `ld.so.cache`
+  on Debian, where both files are). On Debian pkg-config reads the
+  multiarch directory first; Alpine's never reads it.
 - `/usr/lib/aarch64-linux-gnu/dri/kw_drv_video.so` and the link
   `virtio_gpu_drv_video.so` to it: guest VA-API's libva driver
   (`va/build.sh`; va.md), in the layer for the same reason (its link
@@ -595,7 +610,7 @@ of its own with its `main` renamed (`-Dmain=kwtty_main`, so each still
 builds alone, as `test/wasi-binfmt.ts` and `gl/bridge/build-guest.sh` do).
 136 KB against 348 KB as seven programs (vtest-bridge adds 12 KB to it, 67
 KB alone; 2026-11-22). Callers name it: `kwbox TOOL ARGS` with TOOL `tty`,
-`9p`, `vsock`, `shm`, `wasi`, `cmd`, `hotplug` (kwhotplug, which rc starts) or `vtest` (the GL forwarder, which
+`9p`, `vsock`, `shm`, `wasi`, `cmd`, `hotplug` (kwhotplug, which rc starts), `nn` (kwnn: the accelerator's tool, nn.md) or `vtest` (the GL forwarder, which
 serves Mesa's vtest socket; `gl` would also name virtio-gpu's path, which
 has no forwarder), or `growfs DEV DIR` (in `kwbox.c`: grows the ext4 on
 DEV mounted at DIR to DEV's size; the base's `/init` runs it on `/data`). The tool runs with argv[0] and the process name (comm)

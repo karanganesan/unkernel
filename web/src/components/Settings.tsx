@@ -70,7 +70,7 @@ const SETTING_SECTION: Record<string, Tab> = {
 	mem: "boot", cpus: "boot", worker: "boot", jit: "boot", verbose: "boot", append: "boot",
 	distro: "distro", root: "distro", data: "storage", datasize: "storage", wisp: "network",
 	tailscale: "network", tsserver: "network", tsserverkey: "network", tshost: "network",
-	display: "display", gl: "display", vk: "display", sound: "display", mic: "display", cam: "display", autosuspend: "session", askleave: "session",
+	display: "display", gl: "display", vk: "display", nn: "display", sound: "display", mic: "display", cam: "display", autosuspend: "session", askleave: "session",
 };
 
 /** The sections whose options differ from this boot's settings. */

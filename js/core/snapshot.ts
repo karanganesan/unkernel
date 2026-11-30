@@ -24,6 +24,7 @@ import type { ShmSnapshot } from "./shm.ts";
 import type { SerialSnapshot } from "./serial.ts";
 import type { BluetoothSnapshot } from "./bluetooth.ts";
 import type { UsbSnapshot } from "./usb.ts";
+import type { NnSnapshot } from "./nn.ts";
 import type { SoundSnapshot } from "./sound.ts";
 import type { TtySessionSnapshot } from "./tty.ts";
 import type { VirtioTransportSnapshot } from "./virtio.ts";
@@ -72,6 +73,13 @@ export interface DeviceSnapshots {
 	 * the restoring machine (not one of DeviceKind).
 	 */
 	usb?: UsbSnapshot | null;
+	/**
+	 * kwnn: whether the saved machine had the accelerator. No context,
+	 * graph or tensor survives: a restored guest's open files fail, and the
+	 * device is there or not as the restoring machine's WebNN says. Not
+	 * checked (not one of DeviceKind).
+	 */
+	nn?: NnSnapshot | null;
 }
 
 /** The devices of DeviceSnapshots that a restore must find configured, or not, as saved. */

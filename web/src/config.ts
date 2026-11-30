@@ -137,6 +137,14 @@
 //                                      Vulkan instance. Off with another distro, without
 //                                      navigator.gpu, or in a build without kwvk-naga.wasm
 //                                      (vkBlocker()).
+//   ?nn=0 | ?nn=1                      the guest's neural network accelerator (default on):
+//                                      /dev/accel/accel0 (kwnn) in the guest while this browser
+//                                      can make a WebNN context (navigator.ml: today a Chromium
+//                                      with chrome://flags/#web-machine-learning-neural-network
+//                                      on), and no device where it cannot (the SDK's
+//                                      createKernel({ nn }), .agents/nn.md). Nothing is fetched
+//                                      for it: one context is made and destroyed at boot to
+//                                      see whether one can be.
 //   ?gpu=0                             with guest GL, this load only: no virtio-gpu device, so the
 //                                      guest's shells use the vtest link (guest GL as it was
 //                                      before the device, for comparison). Also none with
@@ -298,7 +306,7 @@ export const DEFAULT_CMDLINE = "console=hvc0 rdinit=/init";
 /** localStorage: the saved settings (the header above), a JSON object of strings. */
 export const SETTINGS_KEY = "kw.settings";
 /** The settings' names. ?net=0 is read as ?wisp=0 and never saved. */
-export const SETTING_NAMES: readonly string[] = ["mem", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "tailscale", "tsserver", "tsserverkey", "tshost"];
+export const SETTING_NAMES: readonly string[] = ["mem", "append", "net", "wisp", "jit", "verbose", "display", "sound", "mic", "cam", "data", "datasize", "distro", "root", "worker", "shared", "cpus", "autosuspend", "askleave", "gl", "vk", "nn", "tailscale", "tsserver", "tsserverkey", "tshost"];
 
 /** The saved settings ({} where there are none or localStorage refuses). */
 export function loadSettings(): Record<string, string> {
@@ -453,6 +461,8 @@ export interface Config {
 	vkAsked: boolean;
 	/** Why this page cannot offer guest Vulkan (vkBlocker()), or null. */
 	vkBlocked: string | null;
+	/** The guest's neural network accelerator on this browser's WebNN (?nn=0: off); whether there is one, the boot learns. */
+	nn: boolean;
 	/** Why this load runs without Vulkan although the option asks for it, or null. */
 	vkWhy: string | null;
 	/** kwshm, for the Wayland desktop (wayland.ts): unless ?shm=0 (this load's URL only). */
@@ -548,6 +558,8 @@ export function glBlocker(): string | null {
 
 /** The distros the page offers guest Vulkan on (Debian's loader and vulkan-tools; Alpine is untested). */
 export const VK_DISTROS: readonly string[] = ["debian"];
+/** The Neural networks row's value where this browser gave no WebNN context (boot.ts showNn()), which the option's note reads. */
+export const NN_NONE = "no accelerator";
 
 /**
  * Why this page cannot offer guest Vulkan, or null: no translator in the
@@ -804,6 +816,7 @@ export function readConfig(search: string = location.search, saved: Record<strin
 		// Not settings (SETTING_NAMES): this load's URL only.
 		glStrictWaits: url.get("glwait") === "strict",
 		gpu: glParam && !glWhy && url.get("gpu") !== "0" && params.get("display") !== "0",
+		nn: params.get("nn") !== "0",
 		vk: vkParam && !vkWhy,
 		vkParam,
 		vkAsked,

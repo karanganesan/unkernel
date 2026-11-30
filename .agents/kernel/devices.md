@@ -3,16 +3,16 @@
 The kernel side of each host device. Host sides are in js.md, SMP paths
 in smp.md (Devices), imports and IRQ numbers in kernel.md.
 
-Display, input, sound, camera, vsock, shm, kwvirtio, kwserial, kwbt and kwusb are lazy: each
-`_init` import returns < 0 (kwvirtio, kwserial, kwbt, kwusb: <= 0) when the host has no such
+Display, input, sound, camera, vsock, shm, kwvirtio, kwserial, kwbt, kwusb and kwnn are lazy: each
+`_init` import returns < 0 (kwvirtio, kwserial, kwbt, kwusb, kwnn: <= 0) when the host has no such
 device, and then nothing is registered.
 Display, input and sound allocate nothing until a program opens the
 device, and the host is told on open and close; the camera tells the host
 only at STREAMON and STREAMOFF. None of these imports suspends. A new
 device adds only its own imports (diff the module's imports against a
 build without it). The CLI offers vsock by default and display, sound,
-the camera, shm, virtio-gpu, serial ports, Bluetooth and USB on request (`--display`,
-`--sound`, `--camera`, `--shm`, `--gpu`, `--serial`, `--bluetooth`, `--usb`); the page offers all but shm and virtio-gpu.
+the camera, shm, virtio-gpu, serial ports, Bluetooth, USB and the neural network accelerator on request (`--display`,
+`--sound`, `--camera`, `--shm`, `--gpu`, `--serial`, `--bluetooth`, `--usb`, `--nn`); the page offers all but shm and virtio-gpu.
 
 Sizes (lowered kernel): display +37 KiB, input +49 KiB, sound +142 KiB
 (30 KiB of it OSS; capture adds 871 bytes, 2026-11-29), vsock +45 KiB (+15.7 KB gzip), kwshm +6 KiB (+1.8 KB
@@ -739,6 +739,106 @@ whose parent is not a root hub).
   (ESHUTDOWN), a new device in the port; a SuperSpeed and a full-speed
   device; no controller without the option; a restored snapshot's
   ESHUTDOWN).
+
+## kwnn (neural network accelerator)
+
+`drivers/accel/kwnn.c`, UAPI `include/uapi/drm/kwnn_accel.h`, host
+`js/core/nn.ts`: a compute accelerator (`DRIVER_COMPUTE_ACCEL`,
+`/dev/accel/accel0`, `/sys/class/accel/accel0`, DRM driver name `kwnn`)
+on the platform device `kwnn`, behind which is the host's WebNN. The
+driver moves command streams and memory and knows nothing of what is in
+them; nn.md has the design, the command stream and the user-space side.
+
+- Imports (`wasm_driver_nn_*`): `init` (> 0: the host may have an
+  accelerator; <= 0: none, nothing registered or allocated); `status`
+  (bit 0: one is attached; events the read clears: bit 8 jobs to reap,
+  bit 9 attached or detached); `info(buf, max)` (`struct kwnn_hinfo`: the
+  interface version, the largest command stream, buffer count and reply,
+  and a text: what the host is, or why it has no accelerator; 0 before
+  the host knows); `open(ctx)` and `close(ctx)` (a file; the host ends
+  its context, and its jobs as soon as nothing writes for them);
+  `submit(job)` (a
+  `struct kwnn_hjob`, read during the call: ids, the command stream, the
+  buffers as `{addr, len}` segments with read and write flags, where the
+  reply goes and how long it may be; 0 or a negative errno, and the host
+  may complete the job during the call); `reap(done, max)` (16-byte
+  `struct kwnn_hdone` records: ids, status, the reply's length). None
+  suspends; each is called with `kwnn_lock` held.
+- One IRQ, `WASM_IRQ_NN` (15). Its handler hands the host what other
+  CPUs queued, reads the status and reaps in batches of 64; a change of
+  the attach state is left to a work item (on CPU 0), which registers a
+  DRM device when the host has an accelerator and unplugs it
+  (`drm_dev_unplug()`) when it has none, logging why once (`kwnn: no
+  accelerator: ...`). The driver's init queues that work once, for what
+  the host decided before the interrupt had a handler.
+- An open file is a context of the host's (an id from a counter). A job
+  (`DRM_IOCTL_KWNN_SUBMIT`) copies the command stream and gives the host
+  its buffers as segments, runs of adjacent pages. A buffer is memory of
+  the caller, whose pages are pinned (`pin_user_pages_fast()`, with
+  `FOLL_WRITE` for the ones the host fills; at most 1 GiB a job; 34 ns a
+  page with the unpin, 2026-11-30), or a range of a buffer object. The
+  reply lies in a kernel buffer of the size the caller asked for, copied
+  out by the wait (`DRM_IOCTL_KWNN_WAIT`, or the submit with
+  `DRM_KWNN_SUBMIT_WAIT`). A job that does nothing costs 5.5 us from the
+  guest's ioctl to its return (2026-11-30, Node).
+- Buffer objects (`DRM_IOCTL_KWNN_BO_CREATE`, `_BO_MMAP_OFFSET`, GEM:
+  `DRIVER_GEM`, `drm_gem_private_object_init()`, closed with
+  `DRM_IOCTL_GEM_CLOSE`): zeroed pages of their own (`split_page()`),
+  mapped into the caller with `vm_map_pages()` (shared mappings only),
+  allocated next to each other as far as the allocator has them so: up
+  to 4 MiB one block of the order that holds them, its rest given back;
+  more as a row of 4 MiB blocks, picked from up to 32 more than needed
+  (the rest freed again), and sorted by address. A job names a range by
+  handle and offset and holds a reference; nothing is pinned for it. In
+  a base shell 1, 4 and 16 MiB objects were one run each, where 16 MiB
+  of a program's own memory was 2 to 26 (2026-11-30).
+- The host may write a job's buffers and reply until it has completed
+  the job, and completes every job it took, once, also after the job's
+  file was closed (the browser may still be writing a tensor into the
+  guest's memory). So pins and buffer objects are released only then:
+  by the task that waits for the job, or, for a job whose file was
+  closed (it stays, without a file), by a work item after the reap. The
+  pages the host could write are marked dirty at the unpin.
+- A submit on the host's CPU reaps at once (no interrupt, no sleep for
+  a job the host finished during the call), and a waiting task asks the
+  host once more before it waits. On the host's CPU it then waits in
+  place, for up to `wait_us` microseconds (a module parameter,
+  `/sys/module/kwnn/parameters/wait_us`, 500; 0: never):
+  `kw_host_wait()` (asm/wasm.h, irq.c) gives the host the CPU from the
+  task itself and takes the interrupt where it stands, which a sleep
+  does through a switch to the idle task and one back. Only while the
+  task is all the CPU has to run (an interrupt that wakes another ends
+  it), no signal is pending and no park is on; then, and after
+  `wait_us`, the task sleeps as before, so a long job's waiter does not
+  count as running. A round trip on the stand-in took 15 to 18 us with
+  the sleep and 11 to 13 in place (the UP kernel; 19 to 23 and 15 to 16
+  on CPU 0 of 2), and one on Chromium's WebNN 125 to 140 and 110 to 115
+  (each pair run in turn in one boot, 2026-11-30). A job the host took is bracketed with
+  `kw_host_work_begin()` and `_end()` (kernel.md, IRQs and time): its end
+  is a promise on the host's thread, which a guest busy with something
+  else would otherwise hold up by 20 ms. A wait that a signal or a park cycle
+  interrupts does not restart the submit: the ioctl returns 0 with
+  status `-EINPROGRESS`, and `DRM_IOCTL_KWNN_WAIT` (restartable: its
+  timeout is absolute) takes the job later. A job with
+  `DRM_KWNN_SUBMIT_EVENT` sends a `struct drm_kwnn_event_done` (`read()`,
+  `poll()`), for programs with an event loop.
+- SMP: a job from another CPU goes to CPU 0 by its interrupt (smp.md,
+  Devices), and a task that waits there looks for the job before it
+  sleeps, for up to `look_us` microseconds (a module parameter,
+  `/sys/module/kwnn/parameters/look_us`, 300; 0: never) and only while
+  the file's last job was done within that time, so an inference ends
+  the looking and a graph builder's calls keep it. To sleep and be woken
+  on another CPU costs more than such a job takes: from CPU 1 of 2 a
+  job that does nothing took 46 to 68 us without the look and 9 to 13
+  with it, a round trip on the stand-in 92 to 113 and 63 to 65 (15 to 16
+  on CPU 0), and one on Chromium's WebNN 190 to 290 and 175 to 195 (120
+  to 125 on CPU 0; 2026-11-30). The UP kernel has none of it.
+- A device that is detached, or a restored snapshot's, takes no new
+  file (`open` answers -ENODEV) from the moment it is no longer the
+  host's, before the work item has unplugged it.
+- A device unplugged while a file was open keeps its minor until that
+  file is closed: a new one is then `accel1`.
+- kw_defconfig: DRM_ACCEL, DRM_ACCEL_KWNN.
 
 ## 9p (host file systems)
 

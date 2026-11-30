@@ -19,6 +19,8 @@ import { inlineShm, type Shm, type ShmClient, type ShmStats } from "./shm.ts";
 import { SerialHost, serialPorts, type Serial, type SerialOption, type SerialStats } from "./serial.ts";
 import { BluetoothHost, type Bluetooth, type BluetoothOption, type BluetoothStats } from "./bluetooth.ts";
 import { UsbHost, UsbWorkerSide, attachUsbBackends, usbPorts, type Usb, type UsbOption, type UsbStats } from "./usb.ts";
+import { NnHost, type Nn, type NnOption, type NnOptions, type NnStats } from "./nn.ts";
+import { fakeNn } from "./nn-fake.ts";
 import type { GpuBackend, VirtioGpuStats } from "./virtio-gpu.ts";
 import { attachOn, connectOn, execOn, spawnOn, ttySessions, type AttachOptions, type ConnectOptions, type ExecOptions, type ExecResult, type GuestSocket, type PipeOptions, type Pty, type PtyOptions, type Subprocess, type TtySessionSnapshot } from "./tty.ts";
 import { fetchOver } from "./http.ts";
@@ -264,6 +266,21 @@ export interface CreateKernelOptions {
 	 */
 	usb?: boolean | number | UsbOption;
 	/**
+	 * A neural network accelerator on the browser's WebNN (kwnn, nn.ts): the
+	 * guest gets a compute accelerator device, /dev/accel/accel0 (driver
+	 * kwnn), while a WebNN context can be made on the kernel's thread, and
+	 * at no other time: without navigator.ml (the browser has no WebNN, or
+	 * it is off), or when createContext() refuses, the guest has no device
+	 * and its programs fall back as on a machine without an NPU. `nn` on the
+	 * instance says which it is. true, or options (`contextOptions` for
+	 * guest programs that ask for none; `fake` for the SDK's JavaScript
+	 * reference in place of navigator.ml, which Node needs). Default false:
+	 * the kernel registers nothing. In worker mode WebNN is the kernel
+	 * worker's. With `restore`, a machine saved without the option stays
+	 * without the device (its driver never asked for one): `nn` says so.
+	 */
+	nn?: NnOption;
+	/**
 	 * A virtio-gpu device (kwvirtio, virtio-gpu.ts): the guest gets
 	 * /dev/dri/card0 and renderD128 (driver virtio_gpu), and while a client
 	 * has a framebuffer on its scanout, frame() and `display` show that
@@ -459,6 +476,7 @@ export interface InstanceStats extends KernelStats {
 	serial?: SerialStats;
 	bluetooth?: BluetoothStats;
 	usb?: UsbStats;
+	nn?: NnStats;
 	/** virtio-gpu (gpu option): commands, transfers, flushes. */
 	gpu?: VirtioGpuStats;
 }
@@ -654,6 +672,11 @@ export interface KernelHandle {
 	 */
 	readonly usb: Usb | undefined;
 	/**
+	 * With the nn option: whether the guest has the accelerator (status,
+	 * ready), what its open files hold (contexts) and counters (stats).
+	 */
+	readonly nn: Nn | undefined;
+	/**
 	 * How input and frames reach the kernel: "inline" (this thread),
 	 * "messages" or "shared" (worker mode; see WorkerOption.shared).
 	 */
@@ -678,6 +701,15 @@ export function attachSerialBackends(host: SerialHost, list: SerialOption["attac
 			log(`[serial] ${(e as Error).message}`);
 		}
 	});
+}
+
+/** The nn option as NnHost takes it: `fake` is the SDK's reference WebNN (nn-fake.ts). */
+function nnOptions(opt: NnOption | undefined): NnOptions | undefined {
+	if (!opt) return undefined;
+	const o = opt === true ? {} : opt;
+	if (!o.fake) return o;
+	const fake = fakeNn(o.fake === true ? {} : o.fake);
+	return { ...o, ml: fake.ml, builder: fake.builder, describe: o.describe ?? fake.describe };
 }
 
 /** The bluetooth option's `attach` (one that cannot be attached is logged). */
@@ -716,6 +748,7 @@ export class KernelInstance implements KernelHandle {
 	#usb: UsbHost | undefined;
 	/** @internal Worker mode, in the worker: the bridge to the owner's UsbRemote. */
 	usbWorker: UsbWorkerSide | undefined;
+	#nn: NnHost | undefined;
 	#mounts = new MountTable(undefined, () => {});
 	#commands = new CommandTable(undefined, () => {});
 	#gl: GlHost | undefined;
@@ -744,6 +777,7 @@ export class KernelInstance implements KernelHandle {
 			this.#bluetooth?.shutdown();
 			if (this.usbWorker) this.usbWorker.shutdown();
 			else this.#usb?.shutdown();
+			this.#nn?.shutdown();
 			this.#closeNet();
 			void this.#tailscale?.close();
 			this.#out.close();
@@ -925,6 +959,16 @@ export class KernelInstance implements KernelHandle {
 		return this.#usb;
 	}
 
+	/** @internal WebNN's end, when the nn option is set. */
+	attachNn(host: NnHost | undefined): void {
+		this.#nn = host;
+	}
+
+	/** With the nn option: the guest's accelerator on WebNN (nn.ts NnHost). */
+	get nn(): NnHost | undefined {
+		return this.#nn;
+	}
+
 	/** With the serial option: the guest's serial ports (serial.ts SerialHost). */
 	get serial(): SerialHost | undefined {
 		return this.#serial;
@@ -1067,6 +1111,7 @@ export class KernelInstance implements KernelHandle {
 			serial: this.#serial?.stats,
 			bluetooth: this.#bluetooth?.stats,
 			usb: this.#usb?.stats,
+			nn: this.#nn?.stats,
 			gpu: k.gpu ? { ...k.gpu.stats } : undefined,
 		};
 	}
@@ -1276,6 +1321,9 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	const nUsb = usbPorts(opts.usb);
 	const usbOpt = typeof opts.usb === "object" ? opts.usb : undefined;
 	const usbHost = nUsb ? new UsbHost({ ports: nUsb, log, hiddenClasses: usbOpt?.hiddenClasses }) : undefined;
+	// kwnn: WebNN's end next to the kernel, on this thread (in worker mode this is the worker).
+	const nnOpt = nnOptions(opts.nn);
+	const nnHost = nnOpt && new NnHost(nnOpt, log);
 	const vsock = vopt && !raw ? new VsockHost({
 		send: (pkt) => kernelRef?.vsock.deliver(pkt),
 		bufferSize: typeof vopt === "object" ? vopt.bufferSize : undefined,
@@ -1320,6 +1368,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 			bluetooth: !!opts.bluetooth,
 			onBluetooth: btOpt?.raw ? btOpt.raw.send : btHost && ((m) => btHost.receive(m)),
 			usbPorts: nUsb,
+			nn: !!nnHost,
 			log: opts.log,
 			write: (bytes) => {
 				opts.onOutput?.(bytes);
@@ -1351,6 +1400,15 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 		instance.attachUsb(usbHost);
 		if (usbOpt?.bridge) instance.usbWorker = new UsbWorkerSide(usbHost, usbOpt.bridge);
 		attachUsbBackends(usbHost, usbOpt?.attach, log);
+	}
+	if (nnHost) {
+		nnHost.device = kernel.nn;
+		kernel.nn.end = nnHost;
+		instance.attachNn(nnHost);
+		// A machine saved without the accelerator: its driver never asked for one, and a restored kernel does not ask.
+		if (opts.restore && !opts.restore.devices?.nn) kernel.nn.without ??= "this machine was saved without the accelerator; a boot gives it one";
+		// The boot does not wait for it: the kernel registers the device when this says a context can be made.
+		void nnHost.probe();
 	}
 	instance.skippedDisks = skipped;
 	instance.distro = distro?.disk.info;

@@ -1479,6 +1479,46 @@ external buffer), else as wl_shm windows (frames read back).
   read back; resolve 0.13 ms; 32 frames a second by the row); with a relay
   without external buffers, by readback (1 MB a frame).
 
+## Neural networks
+
+The Neural networks option (`?nn=`, the `#opt-nn` box in Settings'
+Display and sound, under Guest Vulkan; on by default, saved only as
+`nn=0`) boots with the SDK's `createKernel({ nn: true })` (nn.md): the
+guest has a compute accelerator, `/dev/accel/accel0` (kwnn), while this
+browser can make a WebNN context, and no such device where it cannot.
+Nothing is fetched for it; the SDK makes and destroys one context once
+the kernel exists, on the kernel's thread (the worker in worker mode),
+and the boot does not wait for it.
+
+- Every distro and the base shell (`kwbox nn` is in the kw layer); no
+  blocker at page load: whether there is an accelerator is the browser's
+  answer to that context, so the box is never disabled. Sessions record
+  nothing of it (the command line is the same, and a resume is a new
+  host: the kernel's restore notifier drops the old device and the SDK
+  probes again); a session saved with the option off resumes without the
+  device whatever the option says now, and the row says that a boot
+  gives it one.
+- `showNn()` (boot.ts): "asking the browser" (`vm.nn.status` probing),
+  then what the browser gave (`status.description`, e.g. `WebNN
+  (Chrome/158.0.0.0), 95 operations`) and from `vm.nn.stats` the contexts
+  open now and in all, graphs built, computations and failed jobs, every
+  2 s while they change; or "no accelerator" with the reason, an info
+  row and not a failure, and for a browser without `navigator.ml` where
+  Chromium's flag is (`chrome://flags/#web-machine-learning-neural-network`).
+  A context the browser drops takes the device away until another can be
+  made; the row follows.
+- The Neural networks app (`apps/tools/kwnn.ts`, Tools folder;
+  `needs.display`): `kwbox nn info`, then `kwbox nn gui`, the tool's
+  window on the page's display (nn.md, The demo): a picture beside its
+  blur, computed by the browser, against the same in C. Without an
+  accelerator `info` says so and the window blurs in C.
+- Checked with `node test/nn/page-check.mjs` (testing.md): 2026-11-30,
+  headless Chromium 158 with the WebNN feature, the dev server on a local
+  base: worker mode, `--inline` and `--cpus 2` (the row, `kwbox nn test`
+  12 of 12, the tile's window with a 264x276 blur in 6.6 ms, the page's
+  keyboard), and `--no-feature` (the row's reason, no device, the window
+  in C).
+
 ## Wayland desktop
 
 Wayland apps in the guest show as windows on the page, through

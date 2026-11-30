@@ -29,7 +29,7 @@
 // values nextSettings() reads.
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactNode } from "react";
 import { AUTO_SUSPEND_CHOICES, autoSuspendLabel } from "../autosuspend.ts";
-import { DATA_SIZE_DEFAULT, DATA_SIZE_UNCAPPED, DEFAULT_CMDLINE, dataSizeCap, DEFAULT_DISTRO, DISTROS_OFFERED, GL_DISTROS, VK_DISTROS } from "../config.ts";
+import { DATA_SIZE_DEFAULT, DATA_SIZE_UNCAPPED, DEFAULT_CMDLINE, dataSizeCap, DEFAULT_DISTRO, DISTROS_OFFERED, GL_DISTROS, NN_NONE, VK_DISTROS } from "../config.ts";
 import { capitalize } from "../format.ts";
 import { KW } from "../kw.ts";
 import { useStore, type Options as Opts } from "../store.ts";
@@ -426,12 +426,17 @@ export function DisplayOptions() {
 	const vkOff = cfg.vkBlocked ?? (VK_DISTROS.includes(o.distro) ? null : `${VK_DISTROS.join(", ")} only`);
 	const vkNote = vkOff ? `Off: ${vkOff}` : cfg.vkWhy ? `This boot runs without it: ${cfg.vkWhy}`
 		: "Vulkan 1.0 in the guest on this browser's WebGPU (kwvk); loaded on first use";
+	// The accelerator: in the guest only where this browser can make a WebNN context, which this boot's row knows (boot.ts showNn()).
+	const nnNone = useStore((s) => s.checks.some((c) => c.id === "nn" && c.value === NN_NONE));
+	const nnNote = nnNone ? "This boot has none: this browser gave no WebNN context (System, Environment says why)"
+		: "a compute accelerator in the guest (/dev/accel/accel0, kwnn) on this browser's WebNN, where it has one";
 	return (
 		<OptionsForm>
 			<Checks>
 				<Check id="opt-display" name="display" on="on" off="off" value={o.display} label="Display" note="/dev/fb0 and input devices" />
 				<Check id="opt-gl" name="gl" on="on" off="off" value={o.gl} label="Guest GL" blocked={!!glOff} note={glNote} />
 				<Check id="opt-vk" name="vk" on="on" off="off" value={o.vk} label="Guest Vulkan" blocked={!!vkOff} note={vkNote} />
+				<Check id="opt-nn" name="nn" on="on" off="off" value={o.nn} label="Neural networks" note={nnNote} />
 				<Check id="opt-sound" name="sound" on="on" off="off" value={o.sound} label="Sound" note="ALSA and /dev/dsp" />
 				<Check id="opt-mic" name="mic" on="on" off="off" value={o.mic} label="Microphone" blocked={o.sound === "off"}
 					note={o.sound === "off" ? "Off: needs Sound" : "ALSA capture; the browser asks for the microphone only when a program records"} />
