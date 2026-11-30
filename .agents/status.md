@@ -374,12 +374,12 @@ Open:
 11. **Guest neural networks on WebNN** (nn.md): a compute accelerator
     device (`/dev/accel/accel0`, driver `kwnn`) that exists only while
     the browser can make a WebNN context, the host, a user-space driver
-    with all of WebNN and `kwbox nn` are built and tested on a
-    JavaScript stand-in. Not built: the Python binding, the LiteRT and
-    ONNX Runtime plug-ins, the GUI demo, the page's option. WebNN is
-    behind a flag in every stable Chromium and in no other browser
-    (2026-11-30). Not measured: the gain on a real WebNN through the
-    guest, on a CPU-only host and on a real GPU or NPU.
+    with all of WebNN, `kwbox nn` and the Python binding are built and
+    tested, on a JavaScript stand-in and on Chromium's WebNN. Not built:
+    the LiteRT and ONNX Runtime plug-ins, the GUI demo, the page's
+    option. WebNN is behind a flag in every stable Chromium and in no
+    other browser (2026-11-30). Not measured: a whole model through a
+    framework, and anything on a real GPU or NPU.
 
 ## Host file systems: follow-ups
 

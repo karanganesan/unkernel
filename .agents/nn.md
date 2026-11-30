@@ -1,11 +1,11 @@
 # Guest neural networks on WebNN (kwnn)
 
-Built: the kernel's device, the host, the command stream, the C library
-and `kwbox nn` (Parts), tested on a JavaScript stand-in for WebNN
-(`pnpm test:nn`: testing.md). Planned: the Python binding, the framework
-plug-ins, the GUI demo and the page (Parts planned), and the numbers on a
-real WebNN through the guest. `test/nn/probe.mjs` and `test/nn/blur.mjs`
-ask a browser's WebNN directly, with no guest.
+Built: the kernel's device, the host, the command stream, the C library,
+`kwbox nn` and the Python binding (Parts), tested on a JavaScript
+stand-in for WebNN (`pnpm test:nn`) and on Chromium's (`node
+test/nn/check.mjs`; testing.md). Planned: the framework plug-ins, the GUI
+demo and the page (Parts planned). `test/nn/probe.mjs` and
+`test/nn/blur.mjs` ask a browser's WebNN directly, with no guest.
 
 `createKernel({ nn: true })` in a browser whose `navigator.ml` can make a
 context gives the guest a neural network accelerator the way Linux has
@@ -20,7 +20,7 @@ has no such device and its programs run as they do now.
 ```
 app -> LiteRT (pip's ai-edge-litert)    -> libkwnn_litert.so   an external delegate, as Mesa's libteflon.so (planned)
 app -> ONNX Runtime (pip's onnxruntime) -> libkwnn_ort.so      a plugin execution provider (planned)
-app -> kwnn.h, `kwbox nn`, python3 `kwnn` (planned)            all of WebNN, by its own names
+app -> kwnn.h, `kwbox nn`, python3 `kwnn`                      all of WebNN, by its own names
     -> libkwnn (nn/lib): the first /dev/accel/accel* whose DRM driver is kwnn
     -> /dev/accel/accel0 (drivers/accel/kwnn.c): a context per open file, jobs
     -> wasm_driver_nn_* imports, IRQ 15
@@ -572,19 +572,32 @@ sources.debian.org, pkgs.alpinelinux.org.
   a job's time went), `contexts` (per open file: what its graphs ran on
   by `MLGraph.devices`, bytes held). `maxBytes` bounds what one file may
   hold in the browser (4 GiB by default).
-- **In the guest**: `kwbox nn` is in the kw layer; `/usr/lib/kw/rc`'s
-  kwhotplug gives `/dev/accel/accel*` mode 0666 (and the group `render`
-  where the root has it), udev's default for the class, whenever the
-  device comes.
+- **Python** (`nn/py/kwnn.py`, no C: `fcntl.ioctl()` on the node with
+  `ctypes` structures; Python 3.8 or later): the interfaces by their W3C
+  names (`ML().createContext()`, `MLGraphBuilder`, `ctx.createTensor()`,
+  `writeTensor()`, `dispatch()`, `readTensor()`, `opSupportLimits()`),
+  operations through `__getattr__` (any name in `ctx.operations`),
+  buffers from anything with the buffer protocol (`bytes`, `array`,
+  `memoryview`, numpy arrays); what is a promise in JavaScript blocks.
+  Every builder call is a job of its own (about 15 us), so what the
+  browser refuses is raised where it was asked (`kwnn.Error`, with the
+  browser's name and message), and an operand knows its shape at once:
+  the call gives its results ids from a `base` and the reply describes
+  them, since Python cannot know how many operands an operation gives.
+  Beyond WebNN: `graph.compute()` (one job an inference), `ctx.alloc()`
+  (the device's memory as a `memoryview`). `python3 -m kwnn` is `kwbox
+  nn info` in short. Without an accelerator `createContext()` raises
+  `kwnn.NoDevice`.
+- **In the guest**: `kwbox nn` is in the kw layer, and the Python module
+  at `/usr/lib/kw/python/kwnn.py`, linked into
+  `/usr/lib/python3/dist-packages` (Debian's Python finds it there) and
+  put on `PYTHONPATH` by `/etc/profile.d/kw-nn.sh` (the others, virtual
+  environments). `/usr/lib/kw/rc`'s kwhotplug gives `/dev/accel/accel*`
+  mode 0666 (and the group `render` where the root has it), udev's
+  default for the class, whenever the device comes.
 
 ## Parts planned
 
-- **Python** (`nn/python/kwnn.py`, no C: `fcntl.ioctl()` on the node):
-  the interfaces by their W3C names (`ML().createContext()`,
-  `MLGraphBuilder`, `ctx.createTensor()`, ...), operations through
-  `__getattr__`, buffers from anything with the buffer protocol (numpy
-  arrays, `bytes`, `mmap`); what is a promise in JavaScript blocks.
-  Works on any distro and in any virtualenv.
 - **LiteRT delegate** (`nn/litert/`, C, `libkwnn_litert.so`): what
   Teflon is for its NPUs. `Prepare` walks the execution plan and claims
   the nodes whose builtin operator has a mapping that this context's
@@ -601,12 +614,9 @@ sources.debian.org, pkgs.alpinelinux.org.
   a translation of ONNX Runtime's own WebNN provider
   (`onnxruntime/core/providers/webnn/`, MIT), which makes the same
   builder calls from C++.
-- **In the guest**: the libraries, `include/kwnn.h`, `pkgconfig/kwnn.pc`
-  and `python/kwnn.py` in the kw layer under `/usr/lib/kw/`, with
-  `/etc/profile.d/kw-nn.sh` adding the last two to `PKG_CONFIG_PATH` and
-  `PYTHONPATH`. The libraries are glibc builds (Debian); `kwbox nn` and
-  the Python binding work on every distro. `KW_NN=0` builds the base
-  without them.
+- **In the guest**: the shared library (a glibc build, for Debian),
+  `include/kwnn.h` and `pkgconfig/kwnn.pc` in the kw layer under
+  `/usr/lib/kw/`, with `PKG_CONFIG_PATH` set by `/etc/profile.d/kw-nn.sh`.
 - **Page**: on by default, saved only as `nn=0` (`?nn=`), a box under
   Guest Vulkan. Where the probe fails the box says why
   (`chrome://flags/#web-machine-learning-neural-network` for a Chromium

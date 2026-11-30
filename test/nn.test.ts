@@ -10,15 +10,19 @@
 // to CPU 0 and WebNN's end runs in the kernel's worker. Also: no device
 // without the option or where no context can be made (and why, in dmesg),
 // a device that goes and comes back under a program, waits interrupted by
-// signals, and a snapshot restored with and without an accelerator.
+// signals, a snapshot restored with and without an accelerator, and the
+// Python binding (nn/py/kwnn.py, test/nn/kwnn_test.py) on a Python that
+// test/nn/py-tree.sh fetches (Alpine's, mounted over 9p into the base
+// shell; skipped without it).
 //
 //   node --test test/nn.test.ts (pnpm test:nn runs test/nn-host.test.ts first)
 //   UNKERNEL_TEST_KERNEL=path ...        another bundle instead of vendor/build/bundle/unkernel.wasm
+//   UNKERNEL_TEST_PYTHON=dir ...         another Python tree than vendor/build/nn/py
 //   ZIG=path ...                         zig for the guest program (default: zig on PATH)
 import test, { after, before, describe } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,6 +40,9 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const hasDriver = WebAssembly.Module.imports(await loadKernelModule(readFileSync(kernelFile))).some((i) => i.name === "wasm_driver_nn_init");
 const hasSmp = WebAssembly.Module.imports(await loadKernelModule(readFileSync(kernelFile), { smp: true })).some((i) => i.name === "wasm_cpu_start");
 const noDriver = !hasDriver && "the kernel has no kwnn";
+
+const pyTree = path.resolve(process.env.UNKERNEL_TEST_PYTHON ?? path.join(root, "vendor/build/nn/py"));
+const noPython = !existsSync(path.join(pyTree, "lib/ld-musl-aarch64.so.1")) && `no Python tree in ${pyTree} (test/nn/py-tree.sh)`;
 
 const dir = mkdtempSync(path.join(tmpdir(), "kw-nn-test-"));
 const mounts = { "/mnt/nn": { fs: nodeFs(dir), readOnly: true } };
@@ -115,6 +122,33 @@ describe("kwnn", { skip: noDriver }, () => {
 			assert.equal(out.stdout, `P6\n96 64\n255\n${13 + 96 * 64 * 3}\n`);
 		} finally {
 			vm.stop();
+		}
+	});
+
+	test("the Python binding", { skip: noPython, timeout: 600000 }, async (t) => {
+		const py = { "/mnt/py": { fs: nodeFs(pyTree), readOnly: true }, "/mnt/src": { fs: nodeFs(path.join(root, "nn/py")), readOnly: true }, "/mnt/t": { fs: nodeFs(path.join(root, "test/nn")), readOnly: true } };
+		const python = (args: string) => `PYTHONHOME=/mnt/py/usr PYTHONPATH=/mnt/src PYTHONDONTWRITEBYTECODE=1 /mnt/py/lib/ld-musl-aarch64.so.1 --library-path /mnt/py/usr/lib:/mnt/py/lib /mnt/py/usr/bin/python3 ${args}`;
+		const vm = await createKernel({ kernel: testKernel, nn: { fake: true }, mounts: { ...mounts, ...py }, log: () => {} });
+		try {
+			await device(vm);
+			const r = await vm.exec("sh", ["-c", python("/mnt/t/kwnn_test.py")]);
+			t.diagnostic(r.stdout);
+			assert.match(r.stdout, /^kwnn python: 17 passed, 0 skipped, 0 failure\(s\)$/m, r.stdout + r.stderr);
+			assert.equal(r.exitCode, 0);
+			const info = await vm.exec("sh", ["-c", python("-m kwnn")]);
+			assert.match(info.stdout, /^host +FakeMl/m, info.stdout + info.stderr);
+			assert.equal(await trouble(vm), "");
+		} finally {
+			vm.stop();
+		}
+		// Without an accelerator the module says so.
+		const vm2 = await createKernel({ kernel: testKernel, mounts: { ...mounts, ...py }, log: () => {} });
+		try {
+			const r = await vm2.exec("sh", ["-c", python(`-c "import kwnn; print(kwnn.available()); kwnn.ML().createContext()"`)]);
+			assert.match(r.stdout, /^False$/m);
+			assert.match(r.stderr, /kwnn\.NoDevice: NoDevice: no accelerator/, r.stderr);
+		} finally {
+			vm2.stop();
 		}
 	});
 

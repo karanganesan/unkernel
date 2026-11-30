@@ -130,6 +130,12 @@ done
 "${cc_guest[@]}" -c -o "$obj/libkwnn.o" "$root/nn/lib/kwnn.c"
 "${cc_guest[@]}" -o "$layer/usr/bin/kwbox" "$guest/src/kwbox.c" "${objs[@]}" "$obj/vtest-bridge.o" "$obj/libkwnn.o"
 rm -rf "$obj"
+# kwnn's Python binding (nn/py: WebNN by its own names, over the device's
+# ioctls), where the layer's profile puts it on PYTHONPATH and where
+# Debian's Python looks by itself.
+install -D -m 644 "$root/nn/py/kwnn.py" "$layer/usr/lib/kw/python/kwnn.py"
+mkdir -p "$layer/usr/lib/python3/dist-packages"
+ln -s /usr/lib/kw/python/kwnn.py "$layer/usr/lib/python3/dist-packages/kwnn.py"
 ln -s /kw/layer/usr/bin/kwbox "$stage/usr/bin/kwbox"   # for the base shell
 ln -s ../../bin/kwbox "$layer/usr/lib/kw/kwwasi"
 install_tree "$src/rootfs" "$layer"
