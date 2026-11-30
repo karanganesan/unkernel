@@ -13,8 +13,11 @@ const README = `Neural networks: the guest's accelerator is this browser's WebNN
   kwbox nn info      the device (/dev/accel/accel0) and what the browser gave it
   kwbox nn test      small graphs of every kind, checked against C
   kwbox nn bench     a job's round trip, data in and out, a convolution against C
+  kwbox nn devices   a blur on each kind of device the browser is asked for
+                     (default, cpu, gpu, npu) and what it says it ran on
   kwbox nn gui       a window: a picture and its blur (Left/Right: sigma, Space:
-                     drift, C: the same in C on the guest's CPU, 1 2 3: pages, Esc)
+                     drift, C: the same in C on the guest's CPU, D: the next kind
+                     of device, 1 2 3: pages, Esc)
   python3 -c 'import kwnn; print(kwnn.ML().createContext().description)'
                      WebNN by its own names from Python (python3 -m kwnn)
 

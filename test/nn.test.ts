@@ -152,6 +152,67 @@ describe("kwnn", { skip: noDriver }, () => {
 		}
 	});
 
+	test("narrower hosts: the tool asks before it uses", { timeout: 600000 }, async (t) => {
+		// Stand-ins that have less, as a browser's backends differ (nn-fake.ts FakeMlOptions): what the blur's first line must say,
+		// or that it cannot be built; the tool's tests pass on each, skipping what is not there.
+		const blur = (what: string) => new RegExp(`^96x64, sigma 3 \\(19 taps\\), graph ${what}, on cpu$`, "m");
+		for (const c of [
+			{ fake: { without: ["reverse", "quantizeLinear", "dequantizeLinear"] }, blur: blur("plain, padding reflection, bytes in, bytes out") },
+			{ fake: { opTypes: { cast: ["float32", "int32"] } }, blur: blur("[a-z+]+, padding reflection, float32 in, bytes out") },
+			{ fake: { types: ["float32", "int32", "uint8", "int8"], layout: "nchw" as const }, blur: blur("[a-z+]+, padding reflection, bytes in, bytes out") },
+			{ fake: { types: ["float32"] }, blur: blur("[a-z+]+, padding reflection, float32 in, float32 out") },
+			{ fake: { without: ["pad", "slice"] }, blur: blur("plain, padding zeros, bytes in, bytes out") },
+			{ fake: { without: ["conv2d"] }, blur: null, skipped: 1 },
+		]) {
+			const vm = await createKernel({ kernel: testKernel, nn: { fake: c.fake }, mounts, log: () => {} });
+			try {
+				await device(vm);
+				const tests = await vm.exec("kwbox", ["nn", "test"]);
+				assert.match(tests.stdout, new RegExp(`kwnn test: ${11 - (c.skipped ?? 0)} passed, ${c.skipped ?? 0} skipped, 0 failure\\(s\\)`), `${JSON.stringify(c.fake)}: ${tests.stdout}${tests.stderr}`);
+				const r = await vm.exec("kwbox", ["nn", "blur", "-c", "-s", "3", "test:96x64", "/tmp/o.ppm"]);
+				t.diagnostic(`${JSON.stringify(c.fake)}: ${(r.stdout + r.stderr).split("\n")[0]}`);
+				if (c.blur) {
+					assert.equal(r.exitCode, 0, `${JSON.stringify(c.fake)}: ${r.stdout}${r.stderr}`);
+					assert.match(r.stdout, c.blur, JSON.stringify(c.fake));
+					// (zeros at the borders are not C's reflection)
+					if (!/padding zeros/.test(r.stdout)) assert.match(r.stdout, /the pictures differ by at most [01] of 255/, `${JSON.stringify(c.fake)}: ${r.stdout}`);
+				} else {
+					assert.equal(r.exitCode, 1);
+					assert.match(r.stderr, /^kwnn: the blur cannot be built here: conv2d: /m);
+				}
+				assert.equal(await trouble(vm), "");
+			} finally {
+				vm.stop();
+			}
+		}
+	});
+
+	test("kinds of device: asked for by options, and what the host gave is said", { timeout: 600000 }, async (t) => {
+		// A stand-in with a GPU and no context for an NPU.
+		const vm = await createKernel({ kernel: testKernel, nn: { fake: { devices: ["gpu"], refuseKinds: ["npu"] } }, mounts, log: () => {} });
+		try {
+			await device(vm);
+			const all = await vm.exec("kwbox", ["nn", "devices", "96x64"]);
+			t.diagnostic(all.stdout);
+			assert.equal(all.exitCode, 0, all.stdout + all.stderr);
+			assert.match(all.stdout, /^default +no +cpu +[a-z+]+ +[\d.]+ ms +\d+ ms$/m);
+			assert.match(all.stdout, /^cpu +no +cpu +[a-z+]+ +[\d.]+ ms +\d+ ms$/m);
+			assert.match(all.stdout, /^gpu +yes +gpu +[a-z+]+ +[\d.]+ ms +\d+ ms$/m);
+			assert.match(all.stdout, /^npu +no context: context: NotSupportedError: /m);
+			const gpu = await vm.exec("kwbox", ["nn", "-d", "gpu", "info"]);
+			assert.match(gpu.stdout, /^asked for +gpu: \{"deviceType":"gpu","powerPreference":"high-performance","accelerated":true\}\naccelerated +yes$/m, gpu.stdout);
+			// Any options go as they are: the draft's hint alone.
+			const hint = await vm.exec("kwbox", ["nn", "-o", '{"powerPreference":"high-performance"}', "blur", "test:64x48", "/tmp/o.ppm"]);
+			assert.match(hint.stdout, /, on gpu$/m, hint.stdout + hint.stderr);
+			const npu = await vm.exec("kwbox", ["nn", "-d", "npu", "info"]);
+			assert.deepEqual([npu.exitCode, /NotSupportedError/.test(npu.stderr)], [1, true], npu.stderr);
+			assert.equal((await vm.exec("kwbox", ["nn", "-d", "tpu", "info"])).exitCode, 2);
+			assert.equal(await trouble(vm), "");
+		} finally {
+			vm.stop();
+		}
+	});
+
 	test("the Python binding", { skip: noPython, timeout: 600000 }, async (t) => {
 		const py = { "/mnt/py": { fs: nodeFs(pyTree), readOnly: true }, "/mnt/src": { fs: nodeFs(path.join(root, "nn/py")), readOnly: true }, "/mnt/t": { fs: nodeFs(path.join(root, "test/nn")), readOnly: true } };
 		const python = (args: string) => `PYTHONHOME=/mnt/py/usr PYTHONPATH=/mnt/src PYTHONDONTWRITEBYTECODE=1 /mnt/py/lib/ld-musl-aarch64.so.1 --library-path /mnt/py/usr/lib:/mnt/py/lib /mnt/py/usr/bin/python3 ${args}`;

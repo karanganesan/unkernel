@@ -5,6 +5,13 @@
  * host's WebNN; .agents/nn.md), on libkwnn (nn/lib). `kwbox nn` in the kw
  * layer.
  *
+ *   kwnn [-d KIND | -o JSON] COMMAND ...
+ *
+ * -d asks the browser for a kind of device, one of default, cpu, gpu and
+ * npu (kwnn-tool.h says with which options); -o gives the context's
+ * options as they are (MLContextOptions, JSON). Both are hints: info and
+ * devices say what the browser gave.
+ *
  *   kwnn info [-v | --limits]   the device and what its context can do: -v
  *                               lists every operation with the data types
  *                               of its first operand, --limits prints
@@ -30,6 +37,13 @@
  *                               -p builds one of them: plain, sliced,
  *                               folded, sliced+split, folded+split
  *                               (kwnn-tool.h)
+ *
+ *   kwnn devices [-s SIGMA] [WxH]
+ *                               each kind of device in turn: whether the
+ *                               browser makes a context for it, what it
+ *                               says the context runs on, and what a blur
+ *                               takes there (640x480, sigma 4 unless
+ *                               given), built the fastest way for it
  *
  *   kwnn gui [...]              a window with the blur, the tests and the
  *                               device's description (kwnn-gui.c; in kwbox,
@@ -65,10 +79,14 @@ static double now_ms(void)
 	return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
 }
 
+/* The context's options, from -d or -o; NULL: the library's (KWNN_OPTIONS, else none). */
+static const char *context_options;
+static const char *asked = "default";
+
 static kwnn *open_or_exit(void)
 {
 	char err[512];
-	kwnn *nn = kwnn_open(NULL, err, sizeof(err));
+	kwnn *nn = kwnn_open(context_options, err, sizeof(err));
 
 	if (!nn) {
 		fprintf(stderr, "kwnn: %s\n", err);
@@ -109,6 +127,8 @@ static int info_main(int argc, char **argv)
 	ioctl(kwnn_fd(nn), DRM_IOCTL_VERSION, &v);
 	printf("device        %s (%s %d.%d.%d: %s)\n", kwnn_path(nn), dname, v.version_major, v.version_minor, v.version_patchlevel, ddesc);
 	printf("host          %s\n", kwnn_description(nn));
+	if (context_options)
+		printf("asked for     %s: %s\n", asked, context_options);
 	printf("accelerated   %s\n", kwnn_accelerated(nn) < 0 ? "the browser does not say" : kwnn_accelerated(nn) ? "yes" : "no");
 	printf("operations    %u\n", nops);
 	if (kwnn_limit(nn, "input.dataTypes", text, sizeof(text))) {
@@ -565,7 +585,8 @@ static int blur_main(int argc, char **argv)
 		}
 		printf("guest CPU     %.1f ms in C: the accelerator is %.1f times as fast; the pictures differ by at most %d of 255\n", t,
 		       t / best, worst);
-		if (worst > 1 && !strcmp(bl.padding, "reflection")) {
+		// (float32 arithmetic agrees to within 1; a device that computes in half precision may be a level or two off)
+		if (worst > 3 && !strcmp(bl.padding, "reflection")) {
 			fprintf(stderr, "kwnn: the two blurs differ\n");
 			return 1;
 		}
@@ -575,6 +596,84 @@ static int blur_main(int argc, char **argv)
 	kwnn_graph_free(bl.graph);
 	kwnn_close(nn);
 	return 0;
+}
+
+// --- devices ----------------------------------------------------------------
+
+static int devices_main(int argc, char **argv)
+{
+	double sigma = 4;
+	int w = 640, h = 480, k, arg = 1, made = 0;
+
+	for (; arg < argc; arg++) {
+		if (!strcmp(argv[arg], "-s") && arg + 1 < argc)
+			sigma = atof(argv[++arg]);
+		else if (sscanf(argv[arg], "%dx%d", &w, &h) != 2)
+			return 2;
+	}
+	if (!(sigma >= 0.3 && sigma <= 64) || w < 8 || h < 8 || (long long)w * h > 64 << 20)
+		return 2;
+	float *g = gaussian(sigma, &k);
+	if (k / 2 >= w || k / 2 >= h) {
+		fprintf(stderr, "kwnn: sigma %g is too wide for a %dx%d picture\n", sigma, w, h);
+		return 1;
+	}
+	if (!kwnn_available(NULL, 0)) {
+		fprintf(stderr, "kwnn: no accelerator: no /dev/accel device with the kwnn driver (the host has no WebNN, or it is off)\n");
+		return 3;
+	}
+	size_t n = (size_t)w * h * 4;
+	uint8_t *pic = test_picture(w, h);
+
+	printf("kwnn devices: a %dx%d blur, sigma %g (%d taps), on each kind of device the browser is asked for\n", w, h, sigma, k);
+	printf("%-9s %-12s %-12s %-14s %10s  %s\n", "asked", "accelerated", "ran on", "graph", "a blur", "built in");
+	for (unsigned i = 0; i < KWNN_KINDS; i++) {
+		char err[512];
+		kwnn *nn = kwnn_open(kwnn_kinds[i].options, err, sizeof(err));
+		struct blur_tuning tuning = { 0 };
+		struct blur bl;
+		double best = 1e30, t0;
+
+		if (!nn) {
+			printf("%-9s no context: %s\n", kwnn_kinds[i].name, err);
+			continue;
+		}
+		uint8_t *src = kwnn_alloc(nn, n), *dst = kwnn_alloc(nn, n);
+		float *fin = malloc(n * sizeof(float)), *fout = malloc(n * sizeof(float));
+		if (!src || !dst || !fin || !fout) {
+			printf("%-9s %s\n", kwnn_kinds[i].name, src && dst ? "out of memory" : kwnn_error(nn));
+			kwnn_close(nn);
+			continue;
+		}
+		memcpy(src, pic, n);
+		t0 = now_ms();
+		if (blur_graph(nn, &bl, w, h, g, k, &tuning, NULL)) {
+			printf("%-9s the blur cannot be built: %s\n", kwnn_kinds[i].name, kwnn_error(nn));
+			kwnn_close(nn);
+			continue;
+		}
+		double built = now_ms() - t0;
+		for (int run = 0; run < 8; run++) {
+			t0 = now_ms();
+			if (blur_run(&bl, src, dst, w, h, fin, fout)) {
+				best = -1;
+				break;
+			}
+			if (run)
+				best = now_ms() - t0 < best ? now_ms() - t0 : best;
+		}
+		if (best < 0)
+			printf("%-9s the blur fails: %s\n", kwnn_kinds[i].name, kwnn_error(nn));
+		else
+			printf("%-9s %-12s %-12s %-14s %7.1f ms  %.0f ms\n", kwnn_kinds[i].name,
+			       kwnn_accelerated(nn) < 0 ? "not said" : kwnn_accelerated(nn) ? "yes" : "no",
+			       *kwnn_graph_devices(bl.graph) ? kwnn_graph_devices(bl.graph) : "not said", blur_plan_name(&bl.plan), best, built);
+		made += best >= 0;
+		free(fin), free(fout), free(tuning.caps);
+		kwnn_close(nn);
+	}
+	free(pic), free(g);
+	return made ? 0 : 1;
 }
 
 // --- bench ------------------------------------------------------------------
@@ -742,10 +841,35 @@ static int bench_main(int argc, char **argv)
 	return 0;
 }
 
+#ifdef KWNN_GUI
+extern int kwnn_gui_kind;
+#endif
+
 int main(int argc, char **argv)
 {
-	const char *cmd = argc > 1 ? argv[1] : "info";
 	int r = 2;
+
+	// kwnn [-d KIND | -o JSON] COMMAND ...
+	while (argc > 2 && (!strcmp(argv[1], "-d") || !strcmp(argv[1], "-o"))) {
+		if (argv[1][1] == 'o') {
+			context_options = argv[2], asked = "these options";
+		} else {
+			unsigned i = 0;
+
+			while (i < KWNN_KINDS && strcmp(argv[2], kwnn_kinds[i].name))
+				i++;
+			if (i == KWNN_KINDS) {
+				argc = 0;
+				break;
+			}
+			context_options = kwnn_kinds[i].options, asked = kwnn_kinds[i].name;
+#ifdef KWNN_GUI
+			kwnn_gui_kind = i;
+#endif
+		}
+		argv[2] = argv[0], argv += 2, argc -= 2;
+	}
+	const char *cmd = argc > 1 ? argv[1] : argc ? "info" : "";
 
 	if (!strcmp(cmd, "info"))
 		r = info_main(argc - 1, argv + 1);
@@ -755,11 +879,14 @@ int main(int argc, char **argv)
 		r = bench_main(argc - 1, argv + 1);
 	else if (!strcmp(cmd, "blur"))
 		r = blur_main(argc - 1, argv + 1);
+	else if (!strcmp(cmd, "devices"))
+		r = devices_main(argc - 1, argv + 1);
 #ifdef KWNN_GUI
 	else if (!strcmp(cmd, "gui"))
 		return kwnn_gui_main(argc - 1, argv + 1);
 #endif
 	if (r == 2)
-		fprintf(stderr, "usage: kwnn [info [-v | --limits] | test | bench [-n RUNS] [round] [data] [conv] | blur [-s SIGMA] [-c] [-p WAY] [-v] IN.ppm|test:WxH OUT.ppm | gui [--log] [--size WxH] [PICTURE.ppm]]\n");
+		fprintf(stderr, "usage: kwnn [-d default|cpu|gpu|npu | -o JSON] [info [-v | --limits] | test | bench [-n RUNS] [round] [data] [conv] | "
+				"blur [-s SIGMA] [-c] [-p WAY] [-v] IN.ppm|test:WxH OUT.ppm | devices [-s SIGMA] [WxH] | gui [--log] [--size WxH] [PICTURE.ppm]]\n");
 	return r;
 }

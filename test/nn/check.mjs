@@ -17,6 +17,9 @@
 //          printed
 //   bench  kwbox nn bench: a job's round trip, data in and out, a
 //          convolution against C on the guest's CPU
+//   devices  (when named in --steps) kwbox nn devices: the blur on each
+//          kind of device the browser is asked for (default, cpu, gpu,
+//          npu), with what the browser says it ran on
 //
 //   node test/nn/check.mjs [--worker] [--cpus N] [--no-feature] [--steps info,test,blur,bench] [--size WxH] [--sigma S] [--direct]
 //        [--gui WxH] [--cmd SHELL] [--options JSON] [--kernel FILE] [--mem MIB] [--browser BIN] [--flags "FLAG ..."] [--timeout S] [--out DIR]
@@ -215,6 +218,12 @@ if (feature) {
 	if (st.bench) {
 		show("bench");
 		report("bench", st.bench.exitCode === 0 && /round trip/.test(st.bench.stdout) && !/DIFFER/.test(st.bench.stdout));
+	}
+	if (st.devices) {
+		// Each kind of device the browser is asked for: the default one must blur; the others say what they were given.
+		show("devices");
+		const rows = [...st.devices.stdout.matchAll(/^(default|cpu|gpu|npu) +(\S+(?: said)?) +(\S+(?: said)?) +([a-z+]+) +([\d.]+) ms/gm)];
+		report("devices", st.devices.exitCode === 0 && rows.some((m) => m[1] === "default"), rows.map((m) => `${m[1]}: on ${m[3]}, ${m[5]} ms`).join("; "));
 	}
 	if (r.direct) {
 		const d = r.direct;

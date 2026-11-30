@@ -652,8 +652,9 @@ such device, `vm.nn.status` says why, and programs run on the guest's CPU
 as on a machine without an NPU. Tensor data crosses without a copy: the
 browser reads and fills the guest's memory.
 
-Every image has `kwbox nn` (`info`, `test`, `bench`, `blur`, and `gui`: a
-window that blurs a picture on the accelerator beside the same blur in C),
+Every image has `kwbox nn` (`info`, `test`, `bench`, `blur`, `devices`, and
+`gui`: a window that blurs a picture on the accelerator beside the same
+blur in C; `-d cpu|gpu|npu` asks the browser for a kind of device),
 `libkwnn` with `kwnn.h` for C, and a `kwnn` module for Python with the
 W3C API's names. A 640x480 Gaussian blur took 9 ms through the guest, the
 same graph 8.5 ms on the page's own WebNN, and the same blur 400 to 450 ms

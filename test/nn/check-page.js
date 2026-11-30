@@ -5,7 +5,7 @@
 // browser's WebNN (the page's navigator.ml, or the kernel worker's with
 // worker=1), runs the steps in the guest through vm.exec() and posts what
 // they printed; the harness judges. Query: worker=1, cpus=N, mem=MIB,
-// steps=NAME,NAME (of info, test, blur, bench), size=WxH and sigma=S (the
+// steps=NAME,NAME (of info, test, blur, bench, devices), size=WxH and sigma=S (the
 // blur), cmd=SHELL (one more step, "cmd"), direct=1 (the same blur on
 // navigator.ml from this page, for the guest's overhead), options=JSON
 // (MLContextOptions for the guest's programs: nn.contextOptions), gui=WxH
@@ -201,6 +201,7 @@ async function main() {
 	if (steps.includes("test")) await run("test", "kwbox nn test 2>&1");
 	if (steps.includes("blur")) await run("blur", `kwbox nn blur -c -s ${sigma} test:${W}x${H} /tmp/blur.ppm 2>&1 && wc -c < /tmp/blur.ppm`);
 	if (steps.includes("bench")) await run("bench", "kwbox nn bench 2>&1");
+	if (steps.includes("devices")) await run("devices", `kwbox nn devices -s ${sigma} ${W}x${H}`);
 	if (q.get("cmd")) await run("cmd", q.get("cmd"));
 	if (gui) result.gui = await window_(vm, gui).catch((e) => ({ error: String(e?.message || e) }));
 	if (q.has("direct") && result.ml) {

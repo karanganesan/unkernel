@@ -7,7 +7,7 @@
  * glimmer does, so it runs in every image and in the base shell; it needs
  * a display (the page, or the CLI's --display).
  *
- *   kwnn gui [--log] [--size WxH] [PICTURE.ppm]
+ *   kwnn gui [--log] [--size WxH] [--device KIND] [PICTURE.ppm]
  *
  * Three pages (1, 2, 3 or Tab, or a click on their names):
  *
@@ -29,8 +29,11 @@
  *   Info   the device, what the host says it is, the data types with
  *          their sizes, and every operation the browser has.
  *
- * Esc or Q quits. Without an accelerator (a browser without WebNN) it says
- * so, with the reason kwnn_open() gave, and the blur runs in C alone.
+ * D asks the browser for the next kind of device (default, cpu, gpu, npu:
+ * kwnn-tool.h; --device, or the tool's -d, starts with one): a new context,
+ * whose graphs say where they ran. Esc or Q quits. Without an accelerator
+ * (a browser without WebNN) it says so, with the reason kwnn_open() gave,
+ * and the blur runs in C alone.
  *
  * The picture is the tool's generated one unless a PPM is given; it is
  * blurred at --size (default: what fits the display, at most 640x400).
@@ -443,6 +446,10 @@ static char why[512];	/* why there is no accelerator */
 
 #define GRAPHS 6
 
+/* The kind of device the context is asked for: an index into kwnn_kinds (the tool's -d sets it, D steps it). */
+int kwnn_gui_kind;
+static int last_kind;	/* the kind D asked for last, given or not */
+
 /* The blur page's state. */
 static struct {
 	int w, h, k;		/* the picture, and the kernel's taps of the graph that is built */
@@ -463,6 +470,7 @@ static struct {
 	int jobs[2], njobs;
 	double sent[2];
 	int built, want, drift, frames;
+	int devmem;	/* src and dst are the device's memory (kwnn_alloc()) */
 	double ms, best, build_ms, fps, fps_t0;
 	int fps_n;
 	int cpu, cpu_row, worst;	/* the C blur: 0 not asked, 1 and 2 its passes, 3 done */
@@ -495,7 +503,7 @@ static void run_tests(void)
 {
 	char err[256];
 	/* On a context of their own: they make and break what they like. */
-	kwnn *t = kwnn_open(NULL, err, sizeof(err));
+	kwnn *t = kwnn_open(kwnn_kinds[kwnn_gui_kind].options, err, sizeof(err));
 	double t0 = now_ms();
 
 	memset(&T, 0, sizeof(T));
@@ -718,7 +726,7 @@ static int blur_says(struct piece *out, int longest)
 	if (!longest && *B.note)
 		p = piece(p, BAD, 2, -1, "%s", B.note);
 	else
-		p = piece(p, DIM, 1, -1, "Left/Right: sigma   Space: drift   C: compare   1 2 3: pages   Esc: quit");
+		p = piece(p, DIM, 1, -1, "Left/Right: sigma   Space: drift   C: compare   D: device   1 2 3: pages   Esc: quit");
 	return (int)(p - out);
 }
 
@@ -842,6 +850,8 @@ static void draw(void)
 	rect(0, 0, W, H, BG);
 	rect(0, 0, W, LH + 8 * S, PANEL);
 	x = text(x, 5 * S, "kwnn", ACCENT);
+	if (nn && kwnn_gui_kind)
+		x = textf(x + CW, 5 * S, WARN, "asked for %s:", kwnn_kinds[kwnn_gui_kind].name);
 	if (nn)
 		text_n(x + CW, 5 * S, kwnn_description(nn), TEXT, (W - x) / CW - 2);
 	else
@@ -874,6 +884,69 @@ static void set_page(int p)
 	dirty = 1;
 }
 
+static int device_named(const char *name)
+{
+	for (unsigned i = 0; i < KWNN_KINDS; i++)
+		if (!strcmp(name, kwnn_kinds[i].name))
+			return i;
+	return -1;
+}
+
+/*
+ * Ask the browser for another kind of device: a new context, with the
+ * picture in its memory, and the fastest way to blur found anew, since it
+ * is that device's. The old context goes with its graphs and its memory.
+ * Where the browser makes none for the kind, the window stays as it is.
+ */
+static void set_device(int kind)
+{
+	size_t n = (size_t)B.w * B.h * 4;
+	uint8_t *pic = malloc(n), *out = malloc(n), *src, *dst;
+	char err[sizeof(why)];
+	kwnn *next;
+
+	if (!nn || !pic || !out) {
+		free(pic), free(out);
+		return;
+	}
+	blur_flush();
+	next = kwnn_open(kwnn_kinds[kind].options, err, sizeof(err));
+	if (!next) {
+		snprintf(B.note, sizeof(B.note), "no context for %s: %s", kwnn_kinds[kind].name, err);
+		say("device %s refused", kwnn_kinds[kind].name);
+		free(pic), free(out);
+		dirty = D_ALL;
+		return;
+	}
+	memcpy(pic, B.src, n), memcpy(out, B.dst, n);
+	if (B.devmem)
+		kwnn_free(nn, B.src), kwnn_free(nn, B.dst);
+	else
+		free(B.src), free(B.dst);
+	kwnn_close(nn);
+	nn = next;
+	kwnn_gui_kind = kind;
+	src = kwnn_alloc(nn, n), dst = kwnn_alloc(nn, n);
+	B.devmem = src && dst;
+	if (!B.devmem) {
+		kwnn_free(nn, src), kwnn_free(nn, dst);
+		src = pic, dst = out;
+	} else {
+		memcpy(src, pic, n), memcpy(dst, out, n);
+		free(pic), free(out);
+	}
+	B.src = src, B.dst = dst;
+	free(B.tuning.caps);
+	memset(&B.tuning, 0, sizeof(B.tuning));
+	B.ngraphs = 0, B.built = 0, B.cpu = 0, B.drift = 0;
+	B.note[0] = 0;
+	blur_build();
+	B.want = 1;
+	T.ran = 0;
+	say("device %s: %s", kwnn_kinds[kind].name, kwnn_description(nn));
+	dirty = D_ALL;
+}
+
 /* Let the picture drift: its columns one step to the left, the first to the end. */
 static void drift(void)
 {
@@ -898,10 +971,12 @@ int main(int argc, char **argv)
 			logging = 1;
 		else if (!strcmp(argv[i], "--size") && i + 1 < argc && sscanf(argv[i + 1], "%dx%d", &w, &h) == 2)
 			i++;
+		else if (!strcmp(argv[i], "--device") && i + 1 < argc && device_named(argv[i + 1]) >= 0)
+			kwnn_gui_kind = device_named(argv[++i]);
 		else if (argv[i][0] != '-' && !file)
 			file = argv[i];
 		else {
-			fprintf(stderr, "usage: kwnn gui [--log] [--size WxH] [PICTURE.ppm]\n");
+			fprintf(stderr, "usage: kwnn gui [--log] [--size WxH] [--device default|cpu|gpu|npu] [PICTURE.ppm]\n");
 			return 2;
 		}
 	}
@@ -930,14 +1005,19 @@ int main(int argc, char **argv)
 	}
 	signal(SIGINT, on_signal), signal(SIGTERM, on_signal), signal(SIGHUP, on_signal);
 	open_input();
-	nn = kwnn_open(NULL, why, sizeof(why));
+	nn = kwnn_open(kwnn_kinds[kwnn_gui_kind].options, why, sizeof(why));
+	last_kind = kwnn_gui_kind;
 	B.w = w, B.h = h;
 	size_t n = (size_t)w * h * 4;
 	/* The picture and its blur in the device's memory, where the browser reads and writes them in place. */
 	B.src = nn ? kwnn_alloc(nn, n) : NULL;
 	B.dst = nn ? kwnn_alloc(nn, n) : NULL;
-	if (!B.src || !B.dst)
+	B.devmem = B.src && B.dst;
+	if (!B.devmem) {
+		if (nn)
+			kwnn_free(nn, B.src), kwnn_free(nn, B.dst);
 		B.src = malloc(n), B.dst = malloc(n);
+	}
 	B.ref = malloc(n), B.tmp = malloc(n * sizeof(float)), B.fin = malloc(n * sizeof(float)), B.fout = malloc(n * sizeof(float));
 	if (!B.src || !B.dst || !B.ref || !B.tmp || !B.fin || !B.fout) {
 		cleanup();
@@ -978,6 +1058,7 @@ int main(int argc, char **argv)
 			case KEY_RIGHT: if (page == BLUR) set_sigma(B.sigma + 0.5); break;
 			case KEY_SPACE: if (page == BLUR && nn && B.built) B.drift = !B.drift, B.cpu = 0, B.fps_t0 = now_ms(), B.fps_n = 0, dirty = 1; break;
 			case KEY_C: if (page == BLUR && B.cpu != 1 && B.cpu != 2) cpu_start(); break;
+			case KEY_D: if (nn) set_device(last_kind = (last_kind + 1) % KWNN_KINDS); break;	/* (past one the host refused, too) */
 			case KEY_R: if (page == TESTS && nn) run_tests(); break;
 			}
 		}

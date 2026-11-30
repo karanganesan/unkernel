@@ -131,14 +131,15 @@ class FakeTensor implements MlTensorLike {
 }
 
 class FakeGraph implements MlGraphLike {
-	readonly devices: readonly string[] = Object.freeze(["cpu"]);
+	readonly devices: readonly string[];
 	/** @internal */
 	_inputs: Record<string, FakeOperand>;
 	_outputs: Record<string, FakeOperand>;
 	_destroyed = false;
-	constructor(inputs: Record<string, FakeOperand>, outputs: Record<string, FakeOperand>) {
+	constructor(inputs: Record<string, FakeOperand>, outputs: Record<string, FakeOperand>, device: string) {
 		this._inputs = inputs;
 		this._outputs = outputs;
+		this.devices = Object.freeze([device]);
 	}
 	destroy(): void {
 		this._destroyed = true;
@@ -150,20 +151,63 @@ export interface FakeMlOptions {
 	refuse?: Error;
 	/** Every promise settles this much later (ms). Default 0: the next microtask. */
 	delayMs?: number;
+	/**
+	 * A narrower stand-in, as a browser's backend that has less, to see that
+	 * guest programs ask before they use: operations it lacks (its builder
+	 * has no such method and its limits no such entry), the only data types
+	 * it takes at all (of FakeMl's), the only ones an operation takes for
+	 * any of its operands (by the operation's name), and the layout its
+	 * limits say it prefers (default nhwc).
+	 */
+	without?: string[];
+	types?: string[];
+	opTypes?: Record<string, string[]>;
+	layout?: "nchw" | "nhwc";
+	/**
+	 * The kinds of device it has besides the CPU ("gpu", "npu"): a context
+	 * that asks for one it has (deviceType, as Chromium reads it; else
+	 * powerPreference "high-performance" for a GPU and "low-power" for an
+	 * NPU, as the draft hints) gets it: its graphs' `devices` say so and
+	 * the context's `accelerated` is true. One it has not gets the CPU, as
+	 * Chromium gives it; one in `refuseKinds` gets no context. Without
+	 * `devices` a context has no `accelerated` member, as Chromium 158.
+	 */
+	devices?: string[];
+	refuseKinds?: string[];
 }
 
 export class FakeContext implements MlContextLike {
 	readonly lost: Promise<{ message?: string }>;
 	readonly options: object | undefined;
+	/** The kind of device this context was given (FakeMlOptions.devices): "cpu" unless it asked for one the stand-in has. */
+	readonly device: string;
+	readonly accelerated?: boolean;
 	stats = { tensors: 0, writes: 0, dispatches: 0, reads: 0, graphs: 0 };
 	#lost: string | null = null;
 	#resolveLost!: (i: { message?: string }) => void;
 	#ml: FakeMl;
 
-	constructor(ml: FakeMl, options: object | undefined) {
+	constructor(ml: FakeMl, options: object | undefined, device = "cpu") {
 		this.#ml = ml;
 		this.options = options;
+		this.device = device;
+		if (ml.devices.length) this.accelerated = device !== "cpu";
 		this.lost = new Promise((r) => (this.#resolveLost = r));
+	}
+
+	/** @internal The data types this context takes for an operation's operand (or for inputs, constants, outputs: `op` undefined). */
+	_types(op: string | undefined, arg: string): string[] {
+		const ml = this.#ml;
+		let types = op === undefined ? ALL : OPS[op]!.limits[arg]?.dataTypes ?? ALL;
+		if (ml.types) types = types.filter((t) => ml.types!.includes(t));
+		const only = op === undefined ? undefined : ml.opTypes[op];
+		if (only) types = types.filter((t) => only.includes(t));
+		return types;
+	}
+
+	/** @internal */
+	_has(op: string): boolean {
+		return !this.#ml.without.has(op);
 	}
 
 	/** @internal */
@@ -188,9 +232,14 @@ export class FakeContext implements MlContextLike {
 	}
 
 	opSupportLimits(): Record<string, unknown> {
-		const any = { dataTypes: ALL, rankRange: { min: 0, max: 8 } };
-		const limits: Record<string, unknown> = { preferredInputLayout: "nhwc", maxTensorByteLength: 2 ** 31 - 1, input: any, constant: any, output: any };
-		for (const [name, spec] of Object.entries(OPS)) limits[name] = spec.limits;
+		const any = { dataTypes: this._types(undefined, ""), rankRange: { min: 0, max: 8 } };
+		const limits: Record<string, unknown> = { preferredInputLayout: this.#ml.layout, maxTensorByteLength: 2 ** 31 - 1, input: any, constant: any, output: any };
+		for (const [name, spec] of Object.entries(OPS)) {
+			if (!this._has(name)) continue;
+			const entry: Record<string, unknown> = {};
+			for (const [arg, l] of Object.entries(spec.limits)) entry[arg] = { ...l, dataTypes: this._types(name, arg) };
+			limits[name] = entry;
+		}
 		return limits;
 	}
 
@@ -304,17 +353,33 @@ function wrap(dataType: string, v: Float64Array): Float64Array {
 export class FakeMl implements MlLike {
 	refuse: Error | undefined;
 	delayMs: number;
+	readonly without: ReadonlySet<string>;
+	readonly types: readonly string[] | undefined;
+	readonly opTypes: Readonly<Record<string, string[]>>;
+	readonly layout: string;
+	readonly devices: readonly string[];
+	readonly refuseKinds: readonly string[];
 	/** The contexts made, oldest first. */
 	contexts: FakeContext[] = [];
 
 	constructor(opts: FakeMlOptions = {}) {
 		this.refuse = opts.refuse;
 		this.delayMs = opts.delayMs ?? 0;
+		this.without = new Set(opts.without ?? []);
+		this.types = opts.types;
+		this.opTypes = opts.opTypes ?? {};
+		this.layout = opts.layout ?? "nhwc";
+		this.devices = opts.devices ?? [];
+		this.refuseKinds = opts.refuseKinds ?? [];
 	}
 
 	createContext(options?: object): Promise<MlContextLike> {
 		if (this.refuse) return Promise.reject(this.refuse);
-		const ctx = new FakeContext(this, options);
+		// The kind asked for, by the member Chromium reads, else by the draft's hint.
+		const o = (options ?? {}) as { deviceType?: unknown; powerPreference?: unknown };
+		const asked = typeof o.deviceType === "string" ? o.deviceType : o.powerPreference === "high-performance" ? "gpu" : o.powerPreference === "low-power" ? "npu" : "cpu";
+		if (this.refuseKinds.includes(asked)) return Promise.reject(Object.assign(new Error(`The stand-in makes no context for ${asked}.`), { name: "NotSupportedError" }));
+		const ctx = new FakeContext(this, options, asked !== "cpu" && this.devices.includes(asked) ? asked : "cpu");
 		this.contexts.push(ctx);
 		return ctx._later(() => ctx);
 	}
@@ -770,8 +835,15 @@ export class FakeGraphBuilder implements MlBuilderLike {
 	}
 
 	#type(o: FakeOperand, name: string, op: string, arg: string, label: unknown): void {
-		const types = OPS[op]!.limits[arg]?.dataTypes ?? ALL;
+		const types = this.#context._types(op, arg);
 		if (!types.includes(o.dataType)) throw typeError(label, `Unsupported data type ${o.dataType} for argument ${name}, must be one of [${types.join(", ")}].`);
+	}
+
+	/** A descriptor of an input or a constant: of a data type this context takes. */
+	#desc(desc: unknown, what: string): Desc {
+		const d = checkDesc(desc, what), types = this.#context._types(undefined, "");
+		if (!types.includes(d.dataType)) throw new TypeError(`[${what}] Unsupported data type ${d.dataType}, must be one of [${types.join(", ")}].`);
+		return d;
 	}
 
 	#node(op: string, inputs: FakeOperand[], attrs: Record<string, unknown>, outs: Desc[]): FakeOperand[] {
@@ -786,7 +858,7 @@ export class FakeGraphBuilder implements MlBuilderLike {
 
 	input(name: string, desc: object): MlOperandLike {
 		this.#open("input");
-		const o = new FakeOperand(this, checkDesc(desc, `[input ${name}] `));
+		const o = new FakeOperand(this, this.#desc(desc, `input ${name}`));
 		o._input = String(name);
 		this.#inputs[String(name)] = o;
 		return o;
@@ -795,13 +867,13 @@ export class FakeGraphBuilder implements MlBuilderLike {
 	constant(...args: unknown[]): MlOperandLike {
 		this.#open("constant");
 		if (typeof args[0] === "string") {
-			const d = checkDesc({ dataType: args[0], shape: [] }, "constant");
+			const d = this.#desc({ dataType: args[0], shape: [] }, "constant");
 			const o = new FakeOperand(this, d);
 			o._constant = Float64Array.of(Number(args[1]));
 			return o;
 		}
 		if (args[0] instanceof FakeTensor) throw new TypeError("Tensor-backed graph constants are not supported.");
-		const d = checkDesc(args[0], "constant");
+		const d = this.#desc(args[0], "constant");
 		const view = args[1] as ArrayBufferView;
 		if (!view || !ArrayBuffer.isView(view)) throw new TypeError("Failed to execute 'constant' on 'MLGraphBuilder': parameter 2 is not a buffer.");
 		const A = ARRAYS[d.dataType]!;
@@ -827,7 +899,7 @@ export class FakeGraphBuilder implements MlBuilderLike {
 			}
 			this.#built = true;
 			this.#context.stats.graphs++;
-			return new FakeGraph(this.#inputs, outs);
+			return new FakeGraph(this.#inputs, outs, this.#context.device);
 		});
 	}
 
@@ -1114,5 +1186,25 @@ export class FakeGraphBuilder implements MlBuilderLike {
 
 /** createKernel's `nn` option for the fake: `{ nn: fakeNn() }`. */
 export function fakeNn(opts: FakeMlOptions = {}): { ml: FakeMl; builder: typeof FakeGraphBuilder; describe: string } {
-	return { ml: new FakeMl(opts), builder: FakeGraphBuilder, describe: `FakeMl (JavaScript, ${Object.keys(OPS).length} operations)` };
+	const without = (opts.without ?? []).filter((op) => OPS[op]);
+	return { ml: new FakeMl(opts), builder: without.length ? builderWithout(without) : FakeGraphBuilder, describe: `FakeMl (JavaScript, ${Object.keys(OPS).length - without.length} operations)` };
+}
+
+/**
+ * A builder class that lacks some operations, as a browser's does: not a
+ * subclass (the methods would still be up its prototype chain, where
+ * nn.ts finds an operation), but one whose own methods hand the others to
+ * a FakeGraphBuilder it holds.
+ */
+function builderWithout(without: readonly string[]): typeof FakeGraphBuilder {
+	const drop = new Set(without);
+	type Held = { _b: Record<string, (...args: unknown[]) => unknown> };
+	const Shaped = function (this: Held, context: MlContextLike) {
+		Object.defineProperty(this, "_b", { value: new FakeGraphBuilder(context) });
+	};
+	for (const k of Object.getOwnPropertyNames(FakeGraphBuilder.prototype)) {
+		if (k === "constructor" || drop.has(k)) continue;
+		Object.defineProperty(Shaped.prototype, k, { value(this: Held, ...args: unknown[]) { return this._b[k]!(...args); }, writable: true, configurable: true });
+	}
+	return Shaped as unknown as typeof FakeGraphBuilder;
 }

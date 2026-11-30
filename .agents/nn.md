@@ -590,16 +590,37 @@ sources.debian.org, pkgs.alpinelinux.org.
   job's round trip and data in and out, each in the program's memory
   and in the device's, and a convolution against the same in C on the
   guest's CPU), `blur` (`-c` compares with C, `-v` says what the tuning
-  tried, `-p WAY` builds the graph one way) and `gui`, a window (The
-  demo). Each exits 3 with
-  one line where there is no accelerator, but the window, which then
-  blurs in C.
+  tried, `-p WAY` builds the graph one way), `devices` (the blur on each
+  kind of device the browser is asked for, with what it says it gave)
+  and `gui`, a window (The demo). Each exits 3 with one line where there
+  is no accelerator, but the window, which then blurs in C.
+  - A kind of device is a hint in the context's options, which are the
+    browser's affair and still changing (WebNN, Still moving): `-d
+    default|cpu|gpu|npu` before the command sends the members that
+    Chromium (`deviceType`) and the draft (`powerPreference`,
+    `accelerated`) read, a browser ignoring the ones it has not, and `-o
+    JSON` sends any options as they are (as `KWNN_OPTIONS` does for a
+    program that passes none). These names are the tool's shorthand,
+    in one table (`kwnn-tool.h` `kwnn_kinds`); nothing below the tool
+    reads an option (rule 3). What the browser gave is what it says:
+    `accelerated` where the context has it, and each graph's `devices`.
+  - It asks before it uses: operations by `kwnn_has_operation()`, data
+    types by the limits, so on a context that has less it does less and
+    says so (`kwbox nn test` skips; the blur crosses as float32 where
+    `cast` or `quantizeLinear` take no bytes, pads with the edge or
+    zeros where `pad` cannot reflect, and lets the convolutions pad
+    where there is no `pad`), which `test/nn.test.ts` checks on
+    stand-ins made narrower (`fake: { without, types, opTypes, layout }`).
 - **SDK** (`createKernel({ nn })`, `vm.nn`): `true`, or `{ ml, builder,
   fake, contextOptions, maxBytes, describe, log }`. `ml` is anything of
   `navigator.ml`'s shape; `fake` puts `FakeMl` there (`js/core/nn-fake.ts`:
   a reference implementation of 47 operations in JavaScript, for tests
   and the CLI's `--nn`, as `usb-fake.ts` is for kwusb), made on the
-  kernel's thread, so it works in worker mode, where `ml` cannot cross.
+  kernel's thread, so it works in worker mode, where `ml` cannot cross;
+  its own options make it a narrower host (operations it lacks, the only
+  data types it takes, the layout it prefers) or one with kinds of
+  device (`devices`, `refuseKinds`), for tests of what guest programs do
+  there.
   Without the option `wasm_driver_nn_init` answers -ENODEV; with it and
   without `ml` or `navigator.ml` the probe fails and says so.
   `vm.nn.status` (probing, attached, or absent and why), `ready`,
@@ -760,10 +781,20 @@ which the command and the window share).
 What shows it, all programs in the guest:
 
 - `kwbox nn info`: is there a device, what is behind it, what it takes.
-- `kwbox nn blur [-s SIGMA] [-c] IN.ppm|test:WxH OUT.ppm`: the graph
-  above on the accelerator, the picture and the result in the device's
-  memory, and with `-c` the same blur in C on the guest's CPU, with both
-  times and the largest difference between the two results.
+- `kwbox nn devices`: the blur on each kind of device the browser is
+  asked for, built the fastest way for each, with what the browser says
+  it ran on. On this document's host (4 vCPUs, no GPU, no NPU) Chromium
+  158 makes a context for all four and runs every one on the CPU: 7.0 to
+  8.5 ms for 640x480 at sigma 4 whichever was asked (2026-11-30), so the
+  difference between a CPU, a GPU and an NPU is still to be measured
+  where there are any.
+- `kwbox nn blur [-s SIGMA] [-c] [-p WAY] [-v] IN.ppm|test:WxH OUT.ppm`:
+  the blur on the accelerator, built the fastest way, the picture and
+  the result in the device's memory, and with `-c` the same blur in C on
+  the guest's CPU, with both times and the largest difference between
+  the two results (it fails beyond 3 of 255: float32 agrees to within
+  1, and a device that computes in half precision may be a level or two
+  off).
 - `kwbox nn gui` (`guest/src/kwnn-gui.c`): a window on the display
   (`/dev/fb0` and the evdev keyboard and pointer, as glimmer: no toolkit,
   so it is in every image and the base shell). Three pages: **Blur** (the
@@ -780,7 +811,9 @@ What shows it, all programs in the guest:
   WebNN runs them in the order sent, and the accelerator never waits for
   the window's own drawing), only the pictures and the text under them
   are drawn again, and the graphs of the last six kernels are kept, so a
-  sigma seen before needs no build. It lays itself out for the
+  sigma seen before needs no build. D asks the browser for the next kind
+  of device (a new context, tuned anew; the title says what was asked,
+  the status where the graph ran). It lays itself out for the
   display it finds (the page's is its Display window's size, a phone's
   included): the picture's size from the room, the text at twice the
   size from 1000 pixels of width on, and what it says under the slider

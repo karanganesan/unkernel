@@ -11,7 +11,8 @@
 //   2  Right changes sigma (a new graph, a new blur); a press on the slider
 //      does too
 //   3  C computes the same blur in C: the two differ by at most 1 of 255
-//   4  Space lets the picture drift: blurs keep coming
+//   4  Space lets the picture drift: blurs keep coming; D asks for the next
+//      kind of device (a context each, one refused)
 //   5  the Test page runs the tool's tests: none fails
 //   6  the Info page, and Esc: the window ends, the display is black again
 //   7  without an accelerator (no nn option) the window says so and blurs
@@ -62,7 +63,7 @@ function png(frame) {
 }
 
 // Linux key codes (input-event-codes.h).
-const KEY = { ESC: 1, 2: 3, 3: 4, C: 46, SPACE: 57, RIGHT: 106 };
+const KEY = { ESC: 1, 2: 3, 3: 4, D: 32, C: 46, SPACE: 57, RIGHT: 106 };
 
 /** Start the window in a machine with or without the accelerator: what the checks need of it. */
 async function start(nn) {
@@ -114,7 +115,8 @@ function roughness(f, x0, y0, x1, y1) {
 }
 
 try {
-	const g = await start({ fake: true });
+	// (a stand-in with a GPU, and no context for an NPU: what D steps through)
+	const g = await start({ fake: { devices: ["gpu"], refuseKinds: ["npu"] } });
 	const ready = await g.line(/kwnn gui: ready (\d+)x(\d+) picture (\d+)x(\d+) scale (\d+) (.*)/);
 	report("the window starts on the display", Number(ready[1]) === W && Number(ready[2]) === H && /^FakeMl/.test(ready[6]), ready[0]);
 	const first = await g.line(/kwnn gui: blur sigma=4\.0 taps=25 ms=([\d.]+)/);
@@ -148,6 +150,19 @@ try {
 	const rate = await g.line(/(?:kwnn gui: blur [^\n]* fps=[\d.]+\n){2}kwnn gui: blur [^\n]* ms=([\d.]+) fps=([\d.]+)\n/, at);
 	report("Space: the picture drifts, blur after blur", Number(rate[2]) > 0, `${rate[2]} blurs a second, ${rate[1]} ms each`);
 	await g.key(KEY.SPACE);
+
+	// D: the next kind of device, a new context each; one the host refuses leaves the window as it is.
+	at = g.log.length;
+	await g.key(KEY.D);
+	await g.line(/kwnn gui: device cpu: FakeMl[^\n]*\n(?:[^]*?)kwnn gui: blur /, at);
+	await g.key(KEY.D);
+	const onGpu = await g.line(/kwnn gui: device gpu: FakeMl[^\n]*\n(?:[^]*?)kwnn gui: blur [^\n]*/, at);
+	f = await g.shot("gpu");
+	await g.key(KEY.D);
+	const noNpu = await g.line(/kwnn gui: device npu refused/, at);
+	await g.key(KEY.D);
+	await g.line(/kwnn gui: device default: /, at);
+	report("D: another kind of device, a new context", !!onGpu && !!noNpu && !!f, "default, cpu, gpu, npu (refused), default");
 
 	at = g.log.length;
 	await g.key(KEY[2]);

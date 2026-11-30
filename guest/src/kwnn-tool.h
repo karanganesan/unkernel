@@ -19,6 +19,23 @@
 
 #include <time.h>
 
+/*
+ * What to ask a browser for a kind of device (the tool's -d, the window's D). MLContextOptions is the
+ * browser's affair and still changing (.agents/nn.md, WebNN): these are the members that today's Chromium
+ * (deviceType) and the draft (powerPreference, accelerated) read, and a browser ignores the ones it does
+ * not have. A hint, as WebNN has it: the browser says what it gave (kwnn_accelerated(), a graph's
+ * kwnn_graph_devices()). Any other options go as they are (the tool's -o, KWNN_OPTIONS).
+ */
+static const struct kwnn_kind {
+	const char *name, *options;
+} kwnn_kinds[] = {
+	{ "default", NULL },
+	{ "cpu", "{\"deviceType\":\"cpu\",\"accelerated\":false}" },
+	{ "gpu", "{\"deviceType\":\"gpu\",\"powerPreference\":\"high-performance\",\"accelerated\":true}" },
+	{ "npu", "{\"deviceType\":\"npu\",\"powerPreference\":\"low-power\",\"accelerated\":true}" },
+};
+#define KWNN_KINDS (sizeof(kwnn_kinds) / sizeof(kwnn_kinds[0]))
+
 /* A test's result: 1 passed, 0 failed, -1 skipped (kwnn.c). */
 typedef void kwnn_test_hook(void *arg, int result, const char *name, const char *detail);
 /* Run the tool's tests on @nn, each result to @hook; returns how many failed. */
@@ -217,11 +234,26 @@ static kwnn_operand blur_reflect(kwnn_builder *b, kwnn_operand y, unsigned axis,
 
 // A depthwise convolution of @y, of @dims (nhwc), with the kernel g[0..k) along @axis (1 or 2), where @dims
 // shrinks by k - 1: in pieces of at most @chunk taps (0: in one), each over its own part of @y, summed.
-static kwnn_operand blur_conv(kwnn_builder *b, kwnn_operand y, const float *g, int k, unsigned axis, unsigned dims[4], int chunk)
+static kwnn_operand blur_conv(kwnn_builder *b, kwnn_operand y, const float *g, int k, unsigned axis, unsigned dims[4], int chunk, int zeros)
 {
 	unsigned c = dims[3], n = dims[axis] - (k - 1);
 	int step = chunk > 0 && chunk < k ? chunk : k;
 	kwnn_operand sum = 0;
+
+	if (zeros) {
+		// Without pad: the convolution's own padding, zeros (whole kernels only).
+		unsigned shape[4] = { c, axis == 1 ? k : 1, axis == 2 ? k : 1, 1 }, r = k / 2, pads[4] = { axis == 1 ? r : 0, axis == 1 ? r : 0, axis == 2 ? r : 0, axis == 2 ? r : 0 };
+		float *f = malloc((size_t)c * k * sizeof(float));
+
+		if (!f)
+			return 0;
+		for (unsigned i = 0; i < c; i++)
+			memcpy(f + (size_t)i * k, g, k * sizeof(float));
+		sum = kwnn_call(b, "conv2d", "[%o, %o, {'inputLayout': 'nhwc', 'filterLayout': 'ohwi', 'groups': %u, 'padding': %*u}]", y,
+				kwnn_constant(b, "float32", shape, 4, f, (size_t)c * k * sizeof(float)), c, 4u, pads);
+		free(f);
+		return sum;
+	}
 
 	for (int at = 0; at < k; at += step) {
 		int len = k - at < step ? k - at : step;
@@ -267,7 +299,9 @@ static kwnn_graph *blur_way(kwnn *nn, const struct blur *bl, int w, int h, const
 	}
 	if (!floats)
 		y = kwnn_call(b, "cast", "[%o, 'float32']", y);
-	if (!plan->reflect) {
+	int zeros = !plan->reflect && !strcmp(mode, "zeros");	/* no pad at all: the convolutions pad, with zeros */
+
+	if (!plan->reflect && !zeros) {
 		y = kwnn_call(b, "pad", "[%o, %*u, %*u, {'mode': %s}]", y, 4u, pads, 4u, pads, mode);
 		dims[1] += 2 * r, dims[2] += 2 * r;
 	}
@@ -277,7 +311,7 @@ static kwnn_graph *blur_way(kwnn *nn, const struct blur *bl, int w, int h, const
 		y = kwnn_call(b, "transpose", "[%o, {'permutation': %*u}]", y, 4u, swap);
 		shape[0] = 1, shape[1] = dims[2], shape[2] = 1, shape[3] = dims[1] * 4;
 		y = kwnn_call(b, "reshape", "[%o, %*u]", y, 4u, shape);
-		y = blur_conv(b, y, g, k, 1, shape, plan->chunk);
+		y = blur_conv(b, y, g, k, 1, shape, plan->chunk, 0);
 		dims[2] = shape[1];
 		shape[2] = dims[1], shape[3] = 4;
 		y = kwnn_call(b, "reshape", "[%o, %*u]", y, 4u, shape);
@@ -285,12 +319,12 @@ static kwnn_graph *blur_way(kwnn *nn, const struct blur *bl, int w, int h, const
 		// along y: each row's pixels the channels
 		shape[0] = 1, shape[1] = dims[1], shape[2] = 1, shape[3] = dims[2] * 4;
 		y = kwnn_call(b, "reshape", "[%o, %*u]", y, 4u, shape);
-		y = blur_conv(b, y, g, k, 1, shape, plan->chunk);
+		y = blur_conv(b, y, g, k, 1, shape, plan->chunk, 0);
 		dims[1] = shape[1];
 		y = kwnn_call(b, "reshape", "[%o, %*u]", y, 4u, dims);
 	} else {
-		y = blur_conv(b, y, g, k, 2, dims, plan->chunk);
-		y = blur_conv(b, y, g, k, 1, dims, plan->chunk);
+		y = blur_conv(b, y, g, k, 2, dims, plan->chunk, zeros);
+		y = blur_conv(b, y, g, k, 1, dims, plan->chunk, zeros);
 	}
 	if (bl->bytes_out && bl->can_quant && (plan->quant || !bl->can_round)) {
 		y = kwnn_call(b, "quantizeLinear", "[%o, %o, %o]", y, kwnn_constant(b, "float32", ones, 4, &one, sizeof(one)),
@@ -377,7 +411,7 @@ static void blur_tune(kwnn *nn, struct blur *bl, struct blur_tuning *t, int w, i
  */
 static int blur_graph(kwnn *nn, struct blur *bl, int w, int h, const float *g, int k, struct blur_tuning *t, const struct blur_plan *forced)
 {
-	static const char *const modes[] = { "reflection", "edge", "constant" };
+	static const char *const modes[] = { "reflection", "edge", "constant", "zeros" };
 	int class = k > BLUR_CHUNK;
 	char why[512] = "";
 
@@ -404,8 +438,9 @@ static int blur_graph(kwnn *nn, struct blur *bl, int w, int h, const float *g, i
 		if (!bl->graph && !*why)
 			snprintf(why, sizeof(why), "%s", kwnn_error(nn));
 	}
-	// Reflection keeps the borders from darkening; a context without it pads with the edge, or zeros.
-	for (unsigned m = 0; m < 3 && !bl->graph; m++) {
+	// Reflection keeps the borders from darkening; a context without it pads with the edge, or zeros; one
+	// without pad lets the convolutions pad, which is zeros too.
+	for (unsigned m = 0; m < 4 && !bl->graph; m++) {
 		bl->plan = blur_plans[BLUR_PLANS - 1];
 		bl->graph = blur_way(nn, bl, w, h, g, k, &bl->plan, modes[m]);
 		bl->padding = modes[m];
